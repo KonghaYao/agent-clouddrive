@@ -67,8 +67,8 @@ export function createControlledUploadClient(api: API, maxFiles = 20, httpStack?
     // dies before the first request with "Cannot read properties of undefined (reading 'createRequest')".
     ...(httpStack !== undefined ? { httpStack } : {}),
     onBeforeRequest: async request => {
-      controlledURL(request.getURL());
-      const headers = await api.authHeader();
+      controlledURL(api.proxyURL(request.getURL()));
+      const headers = await api.unsafeHeaders();
       Object.entries(headers).forEach(([key, value]) => request.setHeader(key, value));
     },
     onShouldRetry: (failure, _attempt, _options, next) => {
@@ -84,9 +84,9 @@ export class UploadPreflightError extends Error {
 }
 /** Probe the reserved upload URL with the same origin, bearer token and tus header the uploader will use. */
 export async function preflightUpload(api: API, rawURL: string, request: typeof fetch = fetch): Promise<{ offset: number; length: number }> {
-  const url = controlledURL(rawURL);
-  const headers = { ...(await api.authHeader()), 'Tus-Resumable': '1.0.0' };
-  const response = await request(url, { method: 'HEAD', headers, credentials: 'include', cache: 'no-store', referrerPolicy: 'no-referrer' });
+  const url = controlledURL(api.proxyURL(rawURL));
+  const headers = { ...(await api.unsafeHeaders()), 'Tus-Resumable': '1.0.0' };
+  const response = await request(url, { method: 'HEAD', headers, credentials: api.credentials, cache: 'no-store', referrerPolicy: 'no-referrer' });
   if (response.status !== 200) throw new UploadPreflightError(response.status);
   return { offset: Number(response.headers.get('Upload-Offset') ?? 0), length: Number(response.headers.get('Upload-Length') ?? 0) };
 }

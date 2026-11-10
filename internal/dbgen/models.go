@@ -107,6 +107,19 @@ type BatchOperation struct {
 	LeaseToken       int64              `json:"lease_token"`
 }
 
+type BffSession struct {
+	SessionHash     []byte             `json:"session_hash"`
+	Issuer          string             `json:"issuer"`
+	Subject         string             `json:"subject"`
+	AccessTokenEnc  []byte             `json:"access_token_enc"`
+	RefreshTokenEnc []byte             `json:"refresh_token_enc"`
+	CsrfHash        []byte             `json:"csrf_hash"`
+	ExpiresAt       pgtype.Timestamptz `json:"expires_at"`
+	AccessExpiresAt pgtype.Timestamptz `json:"access_expires_at"`
+	CreatedAt       pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt       pgtype.Timestamptz `json:"updated_at"`
+}
+
 type ConversionHead struct {
 	SourceVersionID  pgtype.UUID `json:"source_version_id"`
 	LatestGeneration int64       `json:"latest_generation"`

@@ -6,9 +6,18 @@ import {
   SILENT_IFRAME_TIMEOUT_SECONDS, claimSilentRecovery, clearRecoveryMarker, grantedBusinessScopes,
   readRecoveryMarker, recoverSession, scopesForRecovery, writeRecoveryMarker,
 } from './session-recovery';
+export type AuthMode = 'keycloak' | 'logto';
+export interface AuthUser { profile: { iss: string; sub: string } }
 interface RuntimeConfig { oidc_issuer: string; oidc_client_id: string; oidc_audience?: string; oidc_resource?: string }
-interface AuthValue { user: User | null; me: Me | null; api: API | null; loading: boolean; recovering: boolean; error: string; configured: boolean; login: (scopes: Scope[]) => Promise<void>; logout: () => Promise<void>; refreshMe: () => Promise<void>; startBackgroundAccess: () => Promise<void> }
+interface AuthValue {
+  user: AuthUser | null; me: Me | null; api: API | null; loading: boolean; recovering: boolean;
+  error: string; configured: boolean; authMode: AuthMode;
+  login: (scopes: Scope[]) => Promise<void>; logout: () => Promise<void>; refreshMe: () => Promise<void>; startBackgroundAccess: () => Promise<void>;
+}
 const Context = createContext<AuthValue>(null!);
+export const AUTH_MODE: AuthMode = import.meta.env.VITE_AUTH_MODE === 'logto' ? 'logto' : 'keycloak';
+export const BFF_LOGIN_PATH = '/drive/auth/login';
+export function beginBFFLogin(assign: (url: string) => void = url => window.location.assign(url)): void { assign(BFF_LOGIN_PATH); }
 async function getConfig(): Promise<RuntimeConfig> {
   const defaults = { oidc_issuer: import.meta.env.VITE_OIDC_ISSUER ?? '', oidc_client_id: import.meta.env.VITE_OIDC_CLIENT_ID ?? 'clouddrive-web', oidc_audience: import.meta.env.VITE_OIDC_AUDIENCE ?? 'clouddrive-api' };
   try {
@@ -35,10 +44,11 @@ function createUserManager(config: RuntimeConfig): UserManager {
 }
 /** True only inside a same-tab iframe that is handling the silent-auth callback. */
 export function isSilentCallbackPage(): boolean {
-  return window.self !== window.top && location.pathname === '/auth/callback';
+  return AUTH_MODE !== 'logto' && window.self !== window.top && location.pathname === '/auth/callback';
 }
 /** Answer the parent window; the parent validates state, PKCE and the response. */
 export async function completeSilentCallback(): Promise<void> {
+  if (AUTH_MODE === 'logto') return;
   try {
     const config = await getConfig();
     if (!config.oidc_issuer) return;
@@ -47,7 +57,16 @@ export async function completeSilentCallback(): Promise<void> {
     // The parent owns the bounded timeout and falls back to the manual login page.
   }
 }
-export function AuthProvider({ children }: { children: ReactNode }) {
+function readCookie(name: string): string {
+  for (const part of document.cookie.split(';')) {
+    const [key, ...rest] = part.trim().split('=');
+    if (key === name) {
+      try { return decodeURIComponent(rest.join('=')); } catch { return ''; }
+    }
+  }
+  return '';
+}
+function KeycloakAuthProvider({ children }: { children: ReactNode }) {
   const [manager, setManager] = useState<UserManager | null>(null);
   const [user, setUser] = useState<User | null>(null);
   const [me, setMe] = useState<Me | null>(null);
@@ -135,7 +154,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     })();
     return () => { live = false; };
   }, [api, subjectKey]);
-  const value: AuthValue = { user, me, api, loading, recovering, error, configured, refreshMe,
+  const value: AuthValue = { user, me, api, loading, recovering, error, configured, authMode: 'keycloak', refreshMe,
     startBackgroundAccess: async () => {
       if (!api || !manager) throw new Error('需要先登录');
       const result = await api.post<{ authorization_url: string }>('/v1/delegation/start');
@@ -168,5 +187,65 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     },
   };
   return <Context.Provider value={value}>{children}</Context.Provider>;
+}
+function LogtoAuthProvider({ children }: { children: ReactNode }) {
+  const [user, setUser] = useState<AuthUser | null>(null);
+  const [me, setMe] = useState<Me | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState('');
+  const [configured, setConfigured] = useState(false);
+  const loggedOut = useRef(false);
+  const api = useState(() => new API({
+    mode: 'logto',
+    onUnauthorized: () => { if (!loggedOut.current) window.location.assign('/drive/auth/login'); },
+  }))[0];
+  useEffect(() => {
+    let cancelled = false;
+    void (async () => {
+      try {
+        const response = await fetch('/drive/bff/session', { credentials: 'same-origin', cache: 'no-store', headers: { Accept: 'application/json' } });
+        if (response.status === 401) { setConfigured(true); return; }
+        if (!response.ok) throw new Error('session unavailable');
+        const session = await response.json() as { issuer?: unknown; subject?: unknown };
+        if (typeof session.issuer !== 'string' || typeof session.subject !== 'string' || !session.issuer || !session.subject) throw new Error('invalid session');
+        if (cancelled) return;
+        setUser({ profile: { iss: session.issuer, sub: session.subject } });
+        const value = await api.get<Me>('/v1/me');
+        if (!cancelled) { setMe(value); setError(''); }
+        setConfigured(true);
+      } catch {
+        if (!cancelled) { setError('无法建立 BFF 会话，请检查服务状态后重新登录。'); setConfigured(true); }
+      } finally { if (!cancelled) setLoading(false); }
+    })();
+    return () => { cancelled = true; };
+  }, [api]);
+  const refreshMe = async () => {
+    if (!user) return;
+    setMe(await api.get<Me>('/v1/me'));
+  };
+  const value: AuthValue = { user, me, api, loading, recovering: false, error, configured, authMode: 'logto', refreshMe,
+    startBackgroundAccess: async () => { throw new Error('当前登录模式尚未启用后台授权。'); },
+    login: async () => {
+      loggedOut.current = false;
+      setError('');
+      beginBFFLogin();
+    },
+    logout: async () => {
+      loggedOut.current = true;
+      setMe(null); setUser(null); setLoading(false); setError('');
+      const csrf = readCookie('drive_bff_csrf');
+      try {
+        const response = await fetch('/drive/auth/logout', {
+          method: 'POST', credentials: 'same-origin', cache: 'no-store',
+          headers: csrf ? { 'X-CSRF-Token': csrf } : {},
+        });
+        if (!response.ok && response.status !== 401) setError('退出请求未完成，请重新加载页面。');
+      } catch { setError('退出请求未完成，请重新加载页面。'); }
+    },
+  };
+  return <Context.Provider value={value}>{children}</Context.Provider>;
+}
+export function AuthProvider({ children, mode = AUTH_MODE }: { children: ReactNode; mode?: AuthMode }) {
+  return mode === 'logto' ? <LogtoAuthProvider>{children}</LogtoAuthProvider> : <KeycloakAuthProvider>{children}</KeycloakAuthProvider>;
 }
 export const useAuth = () => useContext(Context);

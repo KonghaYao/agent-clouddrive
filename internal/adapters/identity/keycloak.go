@@ -308,6 +308,11 @@ func (k *Keycloak) verify(ctx context.Context, raw string, requirements ports.To
 	return ports.Subject{Issuer: claims.Issuer, Subject: claims.Subject, Scopes: scopes, ExpiresAt: time.Unix(claims.Expires, 0).UTC(), ClientID: client}, nil
 }
 func (k *Keycloak) ValidateToken(ctx context.Context, raw string, requirements ports.TokenRequirements) (ports.Subject, error) {
+	if requirements.RequireOrganization || requirements.OrganizationID != "" {
+		// Keycloak v1 has no organizational API-resource context. Never ignore
+		// an organization requirement when validating a v1 token.
+		return ports.Subject{}, ports.ErrUnauthorized
+	}
 	subject, e := k.verify(ctx, raw, requirements)
 	if e != nil {
 		return ports.Subject{}, e

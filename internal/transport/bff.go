@@ -1,0 +1,98 @@
+package transport
+
+import (
+	"context"
+	"errors"
+	"net/http"
+
+	"github.com/agentclouddrive/agent-clouddrive/internal/bff"
+	"github.com/agentclouddrive/agent-clouddrive/internal/domain"
+	"github.com/cloudwego/hertz/pkg/app"
+	"github.com/cloudwego/hertz/pkg/protocol"
+)
+
+func (a *API) bffCookie(c *app.RequestContext, name, value string, maxAge int, path string, httpOnly bool) {
+	c.SetCookie(name, value, maxAge, path, "", protocol.CookieSameSiteLaxMode, a.BFF.CookieSecure(), httpOnly)
+}
+
+func (a *API) clearBFFCookie(c *app.RequestContext, name, path string, httpOnly bool) {
+	a.bffCookie(c, name, "", -1, path, httpOnly)
+}
+
+func (a *API) clearBFFCookies(c *app.RequestContext) {
+	a.clearBFFCookie(c, bff.SessionCookieName, bff.SessionCookiePath, true)
+	a.clearBFFCookie(c, bff.CSRFCookieName, bff.SessionCookiePath, false)
+	a.clearBFFCookie(c, bff.TransactionCookieName, bff.TransactionCookiePath, true)
+}
+
+func (a *API) bffError(c *app.RequestContext, e error) {
+	switch {
+	case errors.Is(e, bff.ErrInvalidTransaction):
+		c.JSON(http.StatusBadRequest, map[string]any{"error": domain.NewError(domain.InvalidArgument, "invalid login transaction")})
+	case errors.Is(e, bff.ErrUnauthenticated):
+		c.JSON(http.StatusUnauthorized, map[string]any{"error": domain.NewError(domain.Unauthenticated, "authentication required")})
+	case errors.Is(e, bff.ErrCSRF):
+		c.JSON(http.StatusForbidden, map[string]any{"error": domain.NewError(domain.AccessDenied, "csrf validation failed")})
+	default:
+		c.JSON(http.StatusServiceUnavailable, map[string]any{"error": domain.NewError(domain.DependencyUnavailable, "authentication service unavailable")})
+	}
+}
+
+func (a *API) bffLogin(ctx context.Context, c *app.RequestContext) {
+	login, e := a.BFF.BeginLogin(ctx)
+	if e != nil {
+		a.bffError(c, e)
+		return
+	}
+	a.bffCookie(c, bff.TransactionCookieName, login.Cookie, login.MaxAge, bff.TransactionCookiePath, true)
+	c.Redirect(http.StatusFound, []byte(login.URL))
+}
+
+func (a *API) bffCallback(ctx context.Context, c *app.RequestContext) {
+	if c.Query("error") != "" {
+		a.clearBFFCookie(c, bff.TransactionCookieName, bff.TransactionCookiePath, true)
+		a.bffError(c, bff.ErrInvalidTransaction)
+		return
+	}
+	state := c.Query("state")
+	code := c.Query("code")
+	cookie := string(c.Cookie(bff.TransactionCookieName))
+	result, e := a.BFF.CompleteLogin(ctx, cookie, state, code)
+	if e != nil {
+		a.clearBFFCookie(c, bff.TransactionCookieName, bff.TransactionCookiePath, true)
+		a.bffError(c, e)
+		return
+	}
+	a.clearBFFCookie(c, bff.TransactionCookieName, bff.TransactionCookiePath, true)
+	a.bffCookie(c, bff.SessionCookieName, result.SessionID, result.MaxAge, bff.SessionCookiePath, true)
+	a.bffCookie(c, bff.CSRFCookieName, result.CSRF, result.MaxAge, bff.SessionCookiePath, false)
+	c.Redirect(http.StatusFound, []byte("/drive/"))
+}
+
+func (a *API) bffLogout(ctx context.Context, c *app.RequestContext) {
+	sessionID := string(c.Cookie(bff.SessionCookieName))
+	csrf := string(c.GetHeader("X-CSRF-Token"))
+	e := a.BFF.Logout(ctx, sessionID, csrf)
+	if e != nil {
+		if errors.Is(e, bff.ErrUnauthenticated) {
+			a.clearBFFCookies(c)
+		}
+		a.bffError(c, e)
+		return
+	}
+	a.clearBFFCookies(c)
+	c.Status(http.StatusNoContent)
+}
+
+func (a *API) bffSession(ctx context.Context, c *app.RequestContext) {
+	info, e := a.BFF.Session(ctx, string(c.Cookie(bff.SessionCookieName)))
+	if e != nil {
+		a.bffError(c, e)
+		return
+	}
+	c.JSON(http.StatusOK, map[string]any{
+		"issuer":     info.Issuer,
+		"subject":    info.Subject,
+		"expires_at": info.ExpiresAt,
+	})
+}

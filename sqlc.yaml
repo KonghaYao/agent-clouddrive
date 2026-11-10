@@ -15,6 +15,7 @@ sql:
       - "db/migrations/000011_artifact_visibility_pages.up.sql"
       - "db/migrations/000012_read_cursor_binding.up.sql"
       - "db/migrations/000013_identity_epoch_events.up.sql"
+      - "db/migrations/000014_bff_sessions.up.sql"
     queries: "db/queries"
     gen:
       go:

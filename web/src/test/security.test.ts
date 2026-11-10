@@ -4,6 +4,7 @@ import { APIError, errorText } from '../shared/api';
 describe('business gateway boundary', () => {
   const origin = 'https://drive.example';
   it.each(['/v1/files/f/content', '/v1/tus/s', '/v1/artifacts/a/assets/p.png', '/v1/preview/f/pages/1'])('accepts controlled resource %s', path => expect(controlledURL(path, origin)).toBe(origin + path));
+  it('accepts the BFF-prefixed business gateway only', () => { expect(controlledURL('/drive/bff/v1/files/f/content', origin)).toBe(origin + '/drive/bff/v1/files/f/content'); expect(() => controlledURL('/drive/bff/v1/files/../../admin', origin)).toThrow(); });
   it.each(['https://ocis.example/file', '//ocis.example/file', 'javascript:alert(1)', 'data:text/html,secret', '/api/admin', '/v1/files/../../admin', 'https://user:secret@drive.example/v1/files/f'])('rejects unsafe URL %s', value => expect(() => controlledURL(value, origin)).toThrow());
   it.each(['javascript:alert(1)', 'data:text/html;base64,abc', 'vbscript:msgbox(1)', 'file:///etc/passwd'])('strips unsafe Markdown URL %s', value => expect(safeMarkdownURL(value)).toBe(''));
   it('allows ordinary links and anchors', () => { expect(safeMarkdownURL('https://example.com')).toBe('https://example.com'); expect(safeMarkdownURL('#chapter')).toBe('#chapter'); });

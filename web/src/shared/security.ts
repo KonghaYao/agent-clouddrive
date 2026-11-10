@@ -1,7 +1,7 @@
 /** Keep every binary transfer on the business gateway. Never pass native oCIS URLs through. */
 export function controlledURL(raw: string, origin = window.location.origin): string {
   const url = new URL(raw, origin);
-  if (url.origin !== origin || url.username || url.password || !/^\/v1\/(?:uploads|tus|files|artifacts|preview)(?:\/|$)/.test(url.pathname)) {
+  if (url.origin !== origin || url.username || url.password || !/^\/(?:drive\/bff\/)?v1\/(?:uploads|tus|files|artifacts|preview)(?:\/|$)/.test(url.pathname)) {
     throw new Error('拒绝访问业务网关以外的资源');
   }
   return url.href;

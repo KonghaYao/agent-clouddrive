@@ -3,6 +3,7 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -34,6 +35,135 @@ func baseConfigEnv(t *testing.T) {
 	t.Setenv("DRIVE_STORAGE_MODE", "local")
 	for _, k := range []string{"DRIVE_MASTER_KEYS", "DRIVE_MASTER_KEYS_FILE", "DRIVE_MASTER_KEY_DEFAULT_ID", "DRIVE_MASTER_KEY_ALLOWED_CIDRS", "DRIVE_TRUSTED_PROXY_CIDRS", "DRIVE_DELEGATION_VERIFIED", "DRIVE_DELEGATION_KEY_FILE", "DRIVE_MASTER_KEY_STATUS_URL", "DRIVE_MASTER_KEY_STATUS_TOKEN", "DRIVE_MASTER_KEY_STATUS_TTL_SECONDS", "DRIVE_MASTER_KEY_SCOPES", "DRIVE_MASTER_KEY_INTERACTIVE_CLIENT_ID", "DRIVE_JOB_CREDENTIAL_MODE", "DRIVE_OCIS_SERVICE_TOKEN_URL", "DRIVE_OCIS_SERVICE_CLIENT_ID", "DRIVE_OCIS_SERVICE_CLIENT_SECRET", "DRIVE_OCIS_SERVICE_CLIENT_SECRET_FILE", "DRIVE_OCIS_SERVICE_AUDIENCE", "DRIVE_OCIS_SERVICE_SCOPES", "DRIVE_JOB_CREDENTIAL_TTL_SECONDS", "DRIVE_EXTERNAL_WRITE_ENABLED", "DRIVE_EXTERNAL_WRITE_ISSUERS", "DRIVE_OCIS_WRITE_SERVICE_TOKEN_URL", "DRIVE_OCIS_WRITE_SERVICE_CLIENT_ID", "DRIVE_OCIS_WRITE_SERVICE_CLIENT_SECRET", "DRIVE_OCIS_WRITE_SERVICE_CLIENT_SECRET_FILE", "DRIVE_OCIS_WRITE_SERVICE_AUDIENCE", "DRIVE_OCIS_WRITE_SERVICE_SCOPES", "DRIVE_OCIS_WRITE_SERVICE_TTL_SECONDS", "DRIVE_OCIS_WRITE_SERVICE_VERIFIED", "DRIVE_EXTERNAL_SPACE_ISSUERS", "DRIVE_SPACE_PROVISIONER_ENABLED", "DRIVE_SPACE_PROVISIONER_TOKEN_URL", "DRIVE_SPACE_PROVISIONER_CLIENT_ID", "DRIVE_SPACE_PROVISIONER_CLIENT_SECRET", "DRIVE_SPACE_PROVISIONER_CLIENT_SECRET_FILE", "DRIVE_SPACE_PROVISIONER_AUDIENCE", "DRIVE_SPACE_PROVISIONER_SCOPES", "DRIVE_SPACE_PROVISIONER_VERIFIED", "DRIVE_SPACE_PROVISIONER_NATIVE_INSTANCE"} {
 		t.Setenv(k, "")
+	}
+	for _, k := range []string{"DRIVE_AUTH_PROVIDER", "DRIVE_BFF_ENABLED", "DRIVE_BFF_ISSUER", "DRIVE_BFF_PUBLIC_URL", "DRIVE_BFF_CLIENT_ID", "DRIVE_BFF_CLIENT_SECRET", "DRIVE_BFF_CLIENT_SECRET_FILE", "DRIVE_BFF_CREDENTIALS_FILE", "DRIVE_BFF_REDIRECT_URI", "DRIVE_BFF_API_AUDIENCE", "DRIVE_BFF_API_UPSTREAM", "DRIVE_BFF_POST_LOGOUT_REDIRECT_URI", "DRIVE_BFF_SCOPES", "DRIVE_BFF_SESSION_KEY", "DRIVE_BFF_SESSION_KEY_FILE", "DRIVE_BFF_SESSION_TTL_SECONDS", "DRIVE_BFF_TRANSACTION_TTL_SECONDS", "DRIVE_BFF_INSECURE_COOKIE"} {
+		t.Setenv(k, "")
+	}
+}
+
+func validBFFEnv(t *testing.T) {
+	t.Helper()
+	baseConfigEnv(t)
+	t.Setenv("DRIVE_AUTH_PROVIDER", "logto")
+	t.Setenv("DRIVE_BFF_ISSUER", "https://drive.example.com/oidc")
+	t.Setenv("DRIVE_BFF_PUBLIC_URL", "https://drive.example.com")
+	t.Setenv("DRIVE_BFF_CLIENT_ID", "web-app")
+	t.Setenv("DRIVE_BFF_CLIENT_SECRET", "web-secret")
+	t.Setenv("DRIVE_BFF_API_AUDIENCE", "https://drive.example.com/v2")
+	t.Setenv("DRIVE_BFF_SESSION_KEY", strings.Repeat("k", 32))
+}
+
+func TestBFFDefaultsDisabled(t *testing.T) {
+	baseConfigEnv(t)
+	c, e := Load()
+	if e != nil {
+		t.Fatal(e)
+	}
+	if c.BFFEnabled || c.AuthProvider != "keycloak" {
+		t.Fatalf("v1 default changed: provider=%q bff=%v", c.AuthProvider, c.BFFEnabled)
+	}
+	if c.BFFSessionKey != nil || len(c.BFFScopes) != 0 {
+		t.Fatal("disabled BFF loaded session material")
+	}
+}
+
+func TestBFFRequiresCompleteFailClosedConfiguration(t *testing.T) {
+	validBFFEnv(t)
+	c, e := Load()
+	if e != nil {
+		t.Fatal(e)
+	}
+	if !c.BFFEnabled || c.AuthProvider != "logto" || c.BFFRedirectURI != "https://drive.example.com/drive/auth/callback" ||
+		c.BFFPostLogoutRedirectURI != "https://drive.example.com/drive/" || c.BFFSessionTTL.Seconds() != 28800 ||
+		c.BFFTransactionTTL.Seconds() != 600 || len(c.BFFSessionKey) != 32 || c.BFFAPIUpstream != "http://127.0.0.1:8080" ||
+		len(c.BFFScopes) != 11 || c.BFFScopes[len(c.BFFScopes)-1] != "drive.feedback" {
+		t.Fatalf("valid BFF config not parsed: provider=%q bff=%v redirect=%q session=%v tx=%v", c.AuthProvider, c.BFFEnabled, c.BFFRedirectURI, c.BFFSessionTTL, c.BFFTransactionTTL)
+	}
+	for _, key := range []string{"DRIVE_BFF_ISSUER", "DRIVE_BFF_CLIENT_ID", "DRIVE_BFF_CLIENT_SECRET", "DRIVE_BFF_API_AUDIENCE", "DRIVE_BFF_SESSION_KEY"} {
+		t.Run(key, func(t *testing.T) {
+			validBFFEnv(t)
+			t.Setenv(key, "")
+			if _, e := Load(); e == nil {
+				t.Fatalf("missing %s accepted", key)
+			}
+		})
+	}
+	validBFFEnv(t)
+	t.Setenv("DRIVE_BFF_SESSION_KEY", "short")
+	if _, e := Load(); e == nil {
+		t.Fatal("short session key accepted")
+	}
+	validBFFEnv(t)
+	t.Setenv("DRIVE_BFF_REDIRECT_URI", "https://attacker.example/callback")
+	if _, e := Load(); e == nil {
+		t.Fatal("non-canonical redirect URI accepted")
+	}
+	validBFFEnv(t)
+	t.Setenv("DRIVE_BFF_INSECURE_COOKIE", "1")
+	if _, e := Load(); e == nil {
+		t.Fatal("insecure cookie accepted for https public URL")
+	}
+	validBFFEnv(t)
+	t.Setenv("DRIVE_BFF_API_UPSTREAM", "https://public.example.com")
+	if _, e := Load(); e == nil {
+		t.Fatal("public BFF upstream accepted")
+	}
+	validBFFEnv(t)
+	t.Setenv("DRIVE_LISTEN", "0.0.0.0:9090")
+	t.Setenv("DRIVE_BFF_API_UPSTREAM", "")
+	c, e = Load()
+	if e != nil || c.BFFAPIUpstream != "http://127.0.0.1:9090" {
+		t.Fatalf("wildcard listen did not derive loopback upstream: %q %v", c.BFFAPIUpstream, e)
+	}
+	validBFFEnv(t)
+	t.Setenv("DRIVE_BFF_API_UPSTREAM", "http://10.1.2.3:8080")
+	if _, e := Load(); e != nil {
+		t.Fatalf("private IP upstream rejected: %v", e)
+	}
+}
+
+func TestBFFLocalHTTPRequiresExplicitInsecureCookieOptIn(t *testing.T) {
+	validBFFEnv(t)
+	t.Setenv("DRIVE_BFF_PUBLIC_URL", "http://127.0.0.1:8080")
+	t.Setenv("DRIVE_BFF_ISSUER", "http://127.0.0.1:3001/oidc")
+	t.Setenv("DRIVE_BFF_API_AUDIENCE", "http://127.0.0.1:8080/v2")
+	t.Setenv("DRIVE_BFF_REDIRECT_URI", "")
+	if _, e := Load(); e == nil {
+		t.Fatal("http BFF URL accepted without insecure cookie opt-in")
+	}
+	t.Setenv("DRIVE_BFF_INSECURE_COOKIE", "1")
+	c, e := Load()
+	if e != nil || !c.BFFInsecureCookie || c.BFFRedirectURI != "http://127.0.0.1:8080/drive/auth/callback" {
+		t.Fatalf("local insecure BFF config rejected: %+v %v", c.BFFInsecureCookie, e)
+	}
+}
+
+func TestBFFProviderFlagAndCredentialsFile(t *testing.T) {
+	validBFFEnv(t)
+	t.Setenv("DRIVE_AUTH_PROVIDER", "")
+	t.Setenv("DRIVE_BFF_ENABLED", "1")
+	c, e := Load()
+	if e != nil || !c.BFFEnabled || c.AuthProvider != "logto" {
+		t.Fatalf("BFF_ENABLED did not enable logto: %+v %v", c.AuthProvider, e)
+	}
+	validBFFEnv(t)
+	t.Setenv("DRIVE_BFF_ENABLED", "1")
+	t.Setenv("DRIVE_AUTH_PROVIDER", "keycloak")
+	if _, e := Load(); e == nil {
+		t.Fatal("conflicting provider/flag accepted")
+	}
+
+	validBFFEnv(t)
+	t.Setenv("DRIVE_BFF_CLIENT_ID", "")
+	t.Setenv("DRIVE_BFF_CLIENT_SECRET", "")
+	path := filepath.Join(t.TempDir(), "logto-app-secrets.json")
+	if e := os.WriteFile(path, []byte(`{"apps":{"web":{"client_id":"from-file","client_secret":"from-file-secret"}}}`), 0o600); e != nil {
+		t.Fatal(e)
+	}
+	t.Setenv("DRIVE_BFF_CREDENTIALS_FILE", path)
+	c, e = Load()
+	if e != nil || c.BFFClientID != "from-file" || c.BFFClientSecret != "from-file-secret" {
+		t.Fatalf("provision credentials file not used: %q %v", c.BFFClientID, e)
 	}
 }
 

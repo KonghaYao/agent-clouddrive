@@ -25,6 +25,7 @@ type Querier interface {
 	CommitFileMetadata(ctx context.Context, arg CommitFileMetadataParams) (File, error)
 	CreateAccessTicket(ctx context.Context, arg CreateAccessTicketParams) error
 	CreateArtifactSet(ctx context.Context, arg CreateArtifactSetParams) (ArtifactSet, error)
+	CreateBFFSession(ctx context.Context, arg CreateBFFSessionParams) error
 	CreateBatchItem(ctx context.Context, arg CreateBatchItemParams) (BatchItem, error)
 	CreateBatchOperation(ctx context.Context, arg CreateBatchOperationParams) (BatchOperation, error)
 	CreateFileProjection(ctx context.Context, arg CreateFileProjectionParams) (File, error)
@@ -36,6 +37,8 @@ type Querier interface {
 	CreateUploadSession(ctx context.Context, arg CreateUploadSessionParams) (UploadSession, error)
 	CreateWebSession(ctx context.Context, arg CreateWebSessionParams) error
 	DeferReconciliation(ctx context.Context, arg DeferReconciliationParams) (int64, error)
+	DeleteBFFSession(ctx context.Context, sessionHash []byte) error
+	DeleteExpiredBFFSession(ctx context.Context, sessionHash []byte) error
 	DeleteWebSession(ctx context.Context, tokenHash []byte) error
 	EnqueueOutbox(ctx context.Context, arg EnqueueOutboxParams) (Outbox, error)
 	ExpireExhaustedJobs(ctx context.Context) (int64, error)
@@ -47,6 +50,8 @@ type Querier interface {
 	GetActiveShareGrant(ctx context.Context, id pgtype.UUID) (ShareGrant, error)
 	GetArtifactForGeneration(ctx context.Context, arg GetArtifactForGenerationParams) (ArtifactSet, error)
 	GetArtifactSet(ctx context.Context, id pgtype.UUID) (ArtifactSet, error)
+	GetBFFSession(ctx context.Context, sessionHash []byte) (BffSession, error)
+	GetBFFSessionForUpdate(ctx context.Context, sessionHash []byte) (BffSession, error)
 	GetConversionJob(ctx context.Context, id pgtype.UUID) (ConversionJob, error)
 	GetFile(ctx context.Context, id pgtype.UUID) (File, error)
 	GetFileOperation(ctx context.Context, id pgtype.UUID) (FileOperation, error)
@@ -78,6 +83,7 @@ type Querier interface {
 	LockFile(ctx context.Context, id pgtype.UUID) (File, error)
 	MarkArtifactIndexed(ctx context.Context, arg MarkArtifactIndexedParams) (int64, error)
 	MarkOutboxPublished(ctx context.Context, arg MarkOutboxPublishedParams) (int64, error)
+	PruneExpiredBFFSessions(ctx context.Context) error
 	PruneExpiredSessions(ctx context.Context) error
 	PruneExpiredTickets(ctx context.Context) error
 	PublishArtifact(ctx context.Context, arg PublishArtifactParams) (bool, error)
@@ -100,6 +106,7 @@ type Querier interface {
 	SubmitAnonymousFeedback(ctx context.Context, arg SubmitAnonymousFeedbackParams) (pgtype.UUID, error)
 	TransitionFileOperation(ctx context.Context, arg TransitionFileOperationParams) (FileOperation, error)
 	TriageFeedback(ctx context.Context, arg TriageFeedbackParams) (int64, error)
+	UpdateBFFSessionTokens(ctx context.Context, arg UpdateBFFSessionTokensParams) error
 	UpdateDescendantPaths(ctx context.Context, arg UpdateDescendantPathsParams) (int64, error)
 	UpdateUploadOffset(ctx context.Context, arg UpdateUploadOffsetParams) (int64, error)
 	UpsertPrincipal(ctx context.Context, arg UpsertPrincipalParams) (Principal, error)

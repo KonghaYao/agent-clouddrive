@@ -79,7 +79,7 @@ export async function prepareUploads(ids: string[], o: PrepareUploadOptions): Pr
         o.setError(`上次上传会话已结束（${session.status ?? '未知状态'}），不会继续传输。请重命名后重新上传。`);
         throw new Error('upload session is not writable');
       }
-      const url = controlledURL(session.upload_url);
+      const url = controlledURL(o.api.proxyURL(session.upload_url));
       o.sessions.set(id, session);
       o.clearConflictFor(id);
       o.uppy.setFileState(id, { tus: { uploadUrl: url } });

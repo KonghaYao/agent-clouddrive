@@ -1,0 +1,496 @@
+// Package bff implements the optional Logto-backed browser session boundary.
+// Tokens never reach the browser: the cookie is an opaque identifier, only its
+// SHA-256 hash is stored, and access/refresh tokens are AES-GCM encrypted at rest.
+package bff
+
+import (
+	"context"
+	"crypto/aes"
+	"crypto/cipher"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"io"
+	"strings"
+	"time"
+
+	"github.com/agentclouddrive/agent-clouddrive/internal/ports"
+)
+
+var (
+	ErrUnauthenticated    = errors.New("bff: unauthenticated")
+	ErrInvalidTransaction = errors.New("bff: invalid login transaction")
+	ErrCSRF               = errors.New("bff: csrf validation failed")
+	ErrUnavailable        = errors.New("bff: unavailable")
+)
+
+const (
+	SessionCookieName     = "drive_bff_session"
+	TransactionCookieName = "drive_bff_tx"
+	CSRFCookieName        = "drive_bff_csrf"
+	SessionCookiePath     = "/drive/"
+	TransactionCookiePath = "/drive/auth"
+)
+
+var (
+	transactionAAD = []byte("agent-clouddrive/bff/transaction/v1")
+	sessionAADBase = []byte("agent-clouddrive/bff/session/v1:")
+)
+
+type Provider interface {
+	AuthorizationURL(ctx context.Context, state, nonce, codeChallenge, redirectURI string) (string, error)
+	Exchange(ctx context.Context, code, verifier, redirectURI string) (ports.TokenSet, error)
+	ValidateIDToken(ctx context.Context, raw, nonce string) (ports.Subject, error)
+	Refresh(ctx context.Context, refreshToken string) (ports.TokenSet, error)
+	Revoke(ctx context.Context, token string) error
+}
+
+type SessionStore interface {
+	Create(ctx context.Context, session Session) error
+	Get(ctx context.Context, sessionHash []byte) (Session, error)
+	Delete(ctx context.Context, sessionHash []byte) error
+	// UpdateLocked serializes refresh-token rotation for one session. The
+	// callback must re-check the current token expiry before refreshing.
+	UpdateLocked(ctx context.Context, sessionHash []byte, fn func(Session) (Session, error)) (Session, error)
+}
+
+type Session struct {
+	Hash            []byte
+	Issuer          string
+	Subject         string
+	AccessTokenEnc  []byte
+	RefreshTokenEnc []byte
+	CSRFHash        []byte
+	ExpiresAt       time.Time
+	AccessExpiresAt time.Time
+}
+
+type Config struct {
+	Issuer, ClientID, ClientSecret, RedirectURI, Audience, PublicURL, PostLogoutRedirectURI string
+	Scopes                                                                                  []string
+	SessionTTL                                                                              time.Duration
+	TransactionTTL                                                                          time.Duration
+	SessionKey                                                                              []byte
+	InsecureCookie                                                                          bool
+}
+
+type Service struct {
+	cfg         Config
+	provider    Provider
+	store       SessionStore
+	aead        cipher.AEAD
+	now         func() time.Time
+	random      io.Reader
+	refreshSkew time.Duration
+}
+
+type LoginTransaction struct {
+	Cookie    string
+	URL       string
+	ExpiresAt time.Time
+	MaxAge    int
+}
+
+type LoginResult struct {
+	SessionID string
+	CSRF      string
+	Subject   ports.Subject
+	ExpiresAt time.Time
+	MaxAge    int
+}
+
+type SessionInfo struct {
+	Issuer    string    `json:"issuer"`
+	Subject   string    `json:"subject"`
+	ExpiresAt time.Time `json:"expires_at"`
+}
+
+type transaction struct {
+	State     string    `json:"state"`
+	Nonce     string    `json:"nonce"`
+	Verifier  string    `json:"verifier"`
+	ExpiresAt time.Time `json:"expires_at"`
+}
+
+func New(cfg Config, provider Provider, store SessionStore) (*Service, error) {
+	if provider == nil || store == nil || len(cfg.SessionKey) != 32 || cfg.SessionTTL <= 0 || cfg.TransactionTTL <= 0 ||
+		cfg.Issuer == "" || cfg.ClientID == "" || cfg.ClientSecret == "" || cfg.RedirectURI == "" || cfg.Audience == "" {
+		return nil, ports.ErrInvalid
+	}
+	block, e := aes.NewCipher(cfg.SessionKey)
+	if e != nil {
+		return nil, e
+	}
+	aead, e := cipher.NewGCM(block)
+	if e != nil {
+		return nil, e
+	}
+	cfg.SessionKey = nil
+	return &Service{cfg: cfg, provider: provider, store: store, aead: aead, now: time.Now, random: rand.Reader, refreshSkew: 30 * time.Second}, nil
+}
+
+func (s *Service) CookieSecure() bool            { return !s.cfg.InsecureCookie }
+func (s *Service) SessionTTL() time.Duration     { return s.cfg.SessionTTL }
+func (s *Service) TransactionTTL() time.Duration { return s.cfg.TransactionTTL }
+func (s *Service) Issuer() string                { return s.cfg.Issuer }
+func (s *Service) PublicURL() string             { return s.cfg.PublicURL }
+
+func (s *Service) seal(plain, aad []byte) ([]byte, error) {
+	nonce := make([]byte, s.aead.NonceSize())
+	if _, e := io.ReadFull(s.random, nonce); e != nil {
+		return nil, e
+	}
+	out := []byte{1}
+	out = append(out, nonce...)
+	return s.aead.Seal(out, nonce, plain, aad), nil
+}
+
+func (s *Service) open(data, aad []byte) ([]byte, error) {
+	n := s.aead.NonceSize()
+	if len(data) < 1+n+s.aead.Overhead() || data[0] != 1 {
+		return nil, ports.ErrIntegrity
+	}
+	plain, e := s.aead.Open(nil, data[1:1+n], data[1+n:], aad)
+	if e != nil {
+		return nil, ports.ErrIntegrity
+	}
+	return plain, nil
+}
+
+func (s *Service) sessionAAD(hash []byte) []byte {
+	out := append([]byte{}, sessionAADBase...)
+	return append(out, []byte(hex.EncodeToString(hash))...)
+}
+
+func (s *Service) token() (string, error) {
+	b := make([]byte, 32)
+	if _, e := io.ReadFull(s.random, b); e != nil {
+		return "", e
+	}
+	return base64.RawURLEncoding.EncodeToString(b), nil
+}
+
+func pkceChallenge(verifier string) string {
+	sum := sha256.Sum256([]byte(verifier))
+	return base64.RawURLEncoding.EncodeToString(sum[:])
+}
+
+func safeSubject(value string) bool {
+	return value != "" && len(value) <= 256 && value != "." && value != ".." && !strings.ContainsAny(value, "/\\\x00\r\n")
+}
+func safeIssuer(value string) bool {
+	return value != "" && len(value) <= 512 && !strings.ContainsAny(value, "\x00\r\n")
+}
+
+func (s *Service) BeginLogin(ctx context.Context) (LoginTransaction, error) {
+	state, e := s.token()
+	if e != nil {
+		return LoginTransaction{}, ErrUnavailable
+	}
+	nonce, e := s.token()
+	if e != nil {
+		return LoginTransaction{}, ErrUnavailable
+	}
+	verifier, e := s.token()
+	if e != nil {
+		return LoginTransaction{}, ErrUnavailable
+	}
+	tx := transaction{State: state, Nonce: nonce, Verifier: verifier, ExpiresAt: s.now().Add(s.cfg.TransactionTTL).UTC()}
+	plain, e := json.Marshal(tx)
+	if e != nil {
+		return LoginTransaction{}, ErrUnavailable
+	}
+	sealed, e := s.seal(plain, transactionAAD)
+	if e != nil {
+		return LoginTransaction{}, ErrUnavailable
+	}
+	authURL, e := s.provider.AuthorizationURL(ctx, state, nonce, pkceChallenge(verifier), s.cfg.RedirectURI)
+	if e != nil || authURL == "" {
+		return LoginTransaction{}, ErrUnavailable
+	}
+	return LoginTransaction{
+		Cookie:    base64.RawURLEncoding.EncodeToString(sealed),
+		URL:       authURL,
+		ExpiresAt: tx.ExpiresAt,
+		MaxAge:    int(s.cfg.TransactionTTL / time.Second),
+	}, nil
+}
+
+func (s *Service) openTransaction(cookie string) (transaction, error) {
+	var tx transaction
+	if cookie == "" || len(cookie) > 8192 {
+		return tx, ErrInvalidTransaction
+	}
+	raw, e := base64.RawURLEncoding.DecodeString(cookie)
+	if e != nil || len(raw) > 4096 {
+		return tx, ErrInvalidTransaction
+	}
+	plain, e := s.open(raw, transactionAAD)
+	if e != nil {
+		return tx, ErrInvalidTransaction
+	}
+	if json.Unmarshal(plain, &tx) != nil || tx.State == "" || tx.Nonce == "" || tx.Verifier == "" || tx.ExpiresAt.IsZero() {
+		return tx, ErrInvalidTransaction
+	}
+	return tx, nil
+}
+
+func (s *Service) CompleteLogin(ctx context.Context, txCookie, state, code string) (LoginResult, error) {
+	var out LoginResult
+	tx, e := s.openTransaction(txCookie)
+	if e != nil {
+		return out, e
+	}
+	if !tx.ExpiresAt.After(s.now()) || subtle.ConstantTimeCompare([]byte(tx.State), []byte(state)) != 1 || code == "" {
+		return out, ErrInvalidTransaction
+	}
+	tokens, e := s.provider.Exchange(ctx, code, tx.Verifier, s.cfg.RedirectURI)
+	if e != nil {
+		return out, mapProviderError(e)
+	}
+	if tokens.AccessToken == "" || tokens.IDToken == "" || !strings.EqualFold(tokens.TokenType, "Bearer") ||
+		tokens.ExpiresAt.IsZero() || !tokens.ExpiresAt.After(s.now()) {
+		s.revokeTokens(ctx, tokens)
+		return out, ErrUnauthenticated
+	}
+	subject, e := s.provider.ValidateIDToken(ctx, tokens.IDToken, tx.Nonce)
+	if e != nil {
+		s.revokeTokens(ctx, tokens)
+		return out, mapProviderError(e)
+	}
+	if !safeIssuer(subject.Issuer) || !safeSubject(subject.Subject) || subject.Issuer != s.cfg.Issuer {
+		s.revokeTokens(ctx, tokens)
+		return out, ErrUnauthenticated
+	}
+
+	sessionID, e := s.token()
+	if e != nil {
+		s.revokeTokens(ctx, tokens)
+		return out, ErrUnavailable
+	}
+	sessionHash := sha256.Sum256([]byte(sessionID))
+	csrf, e := s.token()
+	if e != nil {
+		s.revokeTokens(ctx, tokens)
+		return out, ErrUnavailable
+	}
+	csrfHash := sha256.Sum256([]byte(csrf))
+	accessEnc, e := s.seal([]byte(tokens.AccessToken), s.sessionAAD(sessionHash[:]))
+	if e != nil {
+		s.revokeTokens(ctx, tokens)
+		return out, ErrUnavailable
+	}
+	var refreshEnc []byte
+	if tokens.RefreshToken != "" {
+		refreshEnc, e = s.seal([]byte(tokens.RefreshToken), s.sessionAAD(sessionHash[:]))
+		if e != nil {
+			s.revokeTokens(ctx, tokens)
+			return out, ErrUnavailable
+		}
+	}
+	expiresAt := s.now().Add(s.cfg.SessionTTL).UTC()
+	session := Session{
+		Hash:            sessionHash[:],
+		Issuer:          subject.Issuer,
+		Subject:         subject.Subject,
+		AccessTokenEnc:  accessEnc,
+		RefreshTokenEnc: refreshEnc,
+		CSRFHash:        csrfHash[:],
+		ExpiresAt:       expiresAt,
+		AccessExpiresAt: tokens.ExpiresAt.UTC(),
+	}
+	if e = s.store.Create(ctx, session); e != nil {
+		s.revokeTokens(ctx, tokens)
+		return out, ErrUnavailable
+	}
+	return LoginResult{
+		SessionID: sessionID,
+		CSRF:      csrf,
+		Subject:   subject,
+		ExpiresAt: expiresAt,
+		MaxAge:    int(s.cfg.SessionTTL / time.Second),
+	}, nil
+}
+
+func (s *Service) revokeTokens(ctx context.Context, tokens ports.TokenSet) {
+	token := tokens.RefreshToken
+	if token == "" {
+		token = tokens.AccessToken
+	}
+	if token != "" {
+		_ = s.provider.Revoke(ctx, token)
+	}
+}
+
+func mapProviderError(e error) error {
+	if errors.Is(e, ports.ErrUnauthorized) {
+		return ErrUnauthenticated
+	}
+	return ErrUnavailable
+}
+
+// Authorize resolves a browser session and returns an access token for the
+// fixed /v1 upstream. requireCSRF must be true for non-safe HTTP methods.
+func (s *Service) Authorize(ctx context.Context, sessionID, csrf string, requireCSRF bool) (string, error) {
+	if sessionID == "" {
+		return "", ErrUnauthenticated
+	}
+	hash := sha256.Sum256([]byte(sessionID))
+	session, e := s.store.Get(ctx, hash[:])
+	if errors.Is(e, ports.ErrNotFound) {
+		return "", ErrUnauthenticated
+	}
+	if e != nil {
+		return "", ErrUnavailable
+	}
+	if !session.ExpiresAt.After(s.now()) {
+		_ = s.store.Delete(ctx, hash[:])
+		return "", ErrUnauthenticated
+	}
+	if requireCSRF {
+		if csrf == "" {
+			return "", ErrCSRF
+		}
+		csrfHash := sha256.Sum256([]byte(csrf))
+		if subtle.ConstantTimeCompare(session.CSRFHash, csrfHash[:]) != 1 {
+			return "", ErrCSRF
+		}
+	}
+	return s.accessToken(ctx, hash[:], session)
+}
+
+func (s *Service) accessToken(ctx context.Context, hash []byte, session Session) (string, error) {
+	if len(session.AccessTokenEnc) > 0 && s.now().Add(s.refreshSkew).Before(session.AccessExpiresAt) {
+		if plain, e := s.open(session.AccessTokenEnc, s.sessionAAD(hash)); e == nil && len(plain) > 0 {
+			return string(plain), nil
+		}
+	}
+	updated, e := s.store.UpdateLocked(ctx, hash, func(current Session) (Session, error) {
+		// Another request may have refreshed while this request waited for the
+		// row lock. Re-check before spending a refresh token.
+		if len(current.AccessTokenEnc) > 0 && s.now().Add(s.refreshSkew).Before(current.AccessExpiresAt) {
+			return current, nil
+		}
+		if len(current.RefreshTokenEnc) == 0 {
+			return current, ErrUnauthenticated
+		}
+		plain, e := s.open(current.RefreshTokenEnc, s.sessionAAD(hash))
+		if e != nil || len(plain) == 0 {
+			return current, ErrUnauthenticated
+		}
+		tokens, e := s.provider.Refresh(ctx, string(plain))
+		if e != nil || tokens.AccessToken == "" || tokens.ExpiresAt.IsZero() || !tokens.ExpiresAt.After(s.now()) {
+			return current, ErrUnauthenticated
+		}
+		accessEnc, e := s.seal([]byte(tokens.AccessToken), s.sessionAAD(hash))
+		if e != nil {
+			return current, ErrUnavailable
+		}
+		refreshEnc := current.RefreshTokenEnc
+		if tokens.RefreshToken != "" {
+			refreshEnc, e = s.seal([]byte(tokens.RefreshToken), s.sessionAAD(hash))
+			if e != nil {
+				return current, ErrUnavailable
+			}
+		}
+		current.AccessTokenEnc = accessEnc
+		current.RefreshTokenEnc = refreshEnc
+		current.AccessExpiresAt = tokens.ExpiresAt.UTC()
+		return current, nil
+	})
+	if errors.Is(e, ports.ErrNotFound) || errors.Is(e, ErrUnauthenticated) {
+		return "", ErrUnauthenticated
+	}
+	if e != nil {
+		return "", ErrUnavailable
+	}
+	if len(updated.AccessTokenEnc) == 0 {
+		return "", ErrUnauthenticated
+	}
+	plain, e := s.open(updated.AccessTokenEnc, s.sessionAAD(hash))
+	if e != nil || len(plain) == 0 {
+		return "", ErrUnauthenticated
+	}
+	return string(plain), nil
+}
+
+// Invalidate removes a session without requiring CSRF. It is used only after
+// the upstream rejects a token with 401, and by local logout; errors never
+// include token material.
+func (s *Service) Invalidate(ctx context.Context, sessionID string) error {
+	if sessionID == "" {
+		return nil
+	}
+	hash := sha256.Sum256([]byte(sessionID))
+	if e := s.store.Delete(ctx, hash[:]); e != nil {
+		return ErrUnavailable
+	}
+	return nil
+}
+
+func (s *Service) Session(ctx context.Context, sessionID string) (SessionInfo, error) {
+	var out SessionInfo
+	if sessionID == "" {
+		return out, ErrUnauthenticated
+	}
+	hash := sha256.Sum256([]byte(sessionID))
+	session, e := s.store.Get(ctx, hash[:])
+	if errors.Is(e, ports.ErrNotFound) {
+		return out, ErrUnauthenticated
+	}
+	if e != nil {
+		return out, ErrUnavailable
+	}
+	if !session.ExpiresAt.After(s.now()) {
+		_ = s.store.Delete(ctx, hash[:])
+		return out, ErrUnauthenticated
+	}
+	if !safeIssuer(session.Issuer) || !safeSubject(session.Subject) {
+		return out, ErrUnauthenticated
+	}
+	return SessionInfo{Issuer: session.Issuer, Subject: session.Subject, ExpiresAt: session.ExpiresAt.UTC()}, nil
+}
+
+func (s *Service) Logout(ctx context.Context, sessionID, csrf string) error {
+	if sessionID == "" || csrf == "" {
+		return ErrUnauthenticated
+	}
+	hash := sha256.Sum256([]byte(sessionID))
+	session, e := s.store.Get(ctx, hash[:])
+	if errors.Is(e, ports.ErrNotFound) {
+		return ErrUnauthenticated
+	}
+	if e != nil {
+		return ErrUnavailable
+	}
+	if !session.ExpiresAt.After(s.now()) {
+		_ = s.store.Delete(ctx, hash[:])
+		return ErrUnauthenticated
+	}
+	csrfHash := sha256.Sum256([]byte(csrf))
+	if subtle.ConstantTimeCompare(session.CSRFHash, csrfHash[:]) != 1 {
+		return ErrCSRF
+	}
+	var token string
+	if len(session.RefreshTokenEnc) > 0 {
+		if plain, e := s.open(session.RefreshTokenEnc, s.sessionAAD(session.Hash)); e == nil {
+			token = string(plain)
+		}
+	}
+	if token == "" && len(session.AccessTokenEnc) > 0 {
+		if plain, e := s.open(session.AccessTokenEnc, s.sessionAAD(session.Hash)); e == nil {
+			token = string(plain)
+		}
+	}
+	if token != "" {
+		_ = s.provider.Revoke(ctx, token)
+	}
+	if e := s.store.Delete(ctx, hash[:]); e != nil {
+		return ErrUnavailable
+	}
+	return nil
+}

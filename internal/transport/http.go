@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"github.com/agentclouddrive/agent-clouddrive/internal/application"
+	"github.com/agentclouddrive/agent-clouddrive/internal/bff"
 	"github.com/agentclouddrive/agent-clouddrive/internal/domain"
 	"github.com/agentclouddrive/agent-clouddrive/internal/ports"
 	"github.com/cloudwego/hertz/pkg/app"
@@ -25,7 +26,10 @@ import (
 	"time"
 )
 
-type API struct{ Service *application.Service }
+type API struct {
+	Service *application.Service
+	BFF     *bff.Service
+}
 
 func (a *API) origin(origin string) bool {
 	for _, v := range a.Service.Config.AllowedOrigins {
@@ -33,7 +37,7 @@ func (a *API) origin(origin string) bool {
 			return true
 		}
 	}
-	return false
+	return a.BFF != nil && origin != "" && origin == a.BFF.PublicURL()
 }
 func fail(c *app.RequestContext, e error) {
 	if errors.Is(e, application.ErrInvalidOnBehalfOf) {
@@ -180,6 +184,21 @@ func (a *API) Server() *server.Hertz {
 	})
 	h.GET("/.well-known/oauth-protected-resource", func(_ context.Context, c *app.RequestContext) { c.JSON(200, a.Metadata()) })
 	h.GET("/.well-known/oauth-protected-resource/mcp", func(_ context.Context, c *app.RequestContext) { c.JSON(200, a.Metadata()) })
+	if a.BFF != nil {
+		h.GET("/drive/auth/login", a.bffLogin)
+		h.GET("/drive/auth/callback", a.bffCallback)
+		h.POST("/drive/auth/logout", a.bffLogout)
+		h.GET("/drive/bff/session", a.bffSession)
+		proxy, e := newBFFProxy(a, a.Service.Config.BFFAPIUpstream)
+		if e != nil {
+			unavailable := func(_ context.Context, c *app.RequestContext) { a.bffError(c, bff.ErrUnavailable) }
+			h.Any(bffProxyPrefix, unavailable)
+			h.Any(bffProxyPrefix+"/*path", unavailable)
+		} else {
+			h.Any(bffProxyPrefix, proxy.serve)
+			h.Any(bffProxyPrefix+"/*path", proxy.serve)
+		}
+	}
 	h.POST("/v1/session", func(ctx context.Context, c *app.RequestContext) {
 		if !a.origin(string(c.GetHeader("Origin"))) {
 			fail(c, domain.NewError(domain.AccessDenied, "trusted web origin required"))

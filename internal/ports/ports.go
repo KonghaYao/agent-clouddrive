@@ -159,19 +159,32 @@ type ArtifactStore interface {
 }
 
 type Subject struct {
-	Issuer    string    `json:"issuer"`
-	Subject   string    `json:"subject"`
-	Scopes    []string  `json:"scopes"`
-	ExpiresAt time.Time `json:"expires_at"`
-	ClientID  string    `json:"client_id,omitempty"`
+	Issuer         string    `json:"issuer"`
+	Subject        string    `json:"subject"`
+	Scopes         []string  `json:"scopes"`
+	ExpiresAt      time.Time `json:"expires_at"`
+	ClientID       string    `json:"client_id,omitempty"`
+	OrganizationID string    `json:"organization_id,omitempty"`
 }
 type SubjectStatus struct {
 	Enabled      bool
 	NativeUserID string
 }
 type TokenRequirements struct {
-	Scopes   []string
-	Resource string
+	Scopes              []string
+	Resource            string
+	OrganizationID      string
+	RequireOrganization bool
+}
+
+// TokenSet is an OAuth token response. Secrets carry json:"-" so accidental
+// serialization can never expose them.
+type TokenSet struct {
+	AccessToken  string    `json:"-"`
+	RefreshToken string    `json:"-"`
+	IDToken      string    `json:"-"`
+	TokenType    string    `json:"token_type"`
+	ExpiresAt    time.Time `json:"expires_at"`
 }
 
 // AuditCapability 只能由显式审核入口构造，vault 必须重新验证持久授权。

@@ -33,17 +33,64 @@ export function errorText(error: unknown): string {
   if (error instanceof Error && error.name === 'AbortError') return '请求已取消。';
   return '网络请求失败，请检查连接后重试。';
 }
+export type BrowserAuthMode = 'keycloak' | 'logto';
+export interface BFFAuthOptions { mode: 'logto'; onUnauthorized?: () => void }
+type AuthSource = (() => Promise<string>) | BFFAuthOptions;
+function cookie(name: string): string {
+  for (const part of document.cookie.split(';')) {
+    const [key, ...rest] = part.trim().split('=');
+    if (key === name) {
+      try { return decodeURIComponent(rest.join('=')); } catch { return ''; }
+    }
+  }
+  return '';
+}
 export class API {
   csrfToken = '';
-  constructor(private token: () => Promise<string>) {}
+  readonly mode: BrowserAuthMode;
+  private token?: () => Promise<string>;
+  private onUnauthorized?: () => void;
+  constructor(auth: AuthSource) {
+    if (typeof auth === 'function') {
+      this.mode = 'keycloak';
+      this.token = auth;
+    } else {
+      this.mode = 'logto';
+      this.onUnauthorized = auth.onUnauthorized;
+    }
+  }
+  get credentials(): RequestCredentials { return this.mode === 'logto' ? 'same-origin' : 'include'; }
+  /** Map a business /v1 path onto the BFF prefix; never map external URLs. */
+  proxyURL(raw: string): string {
+    if (this.mode !== 'logto') return raw;
+    const url = new URL(raw, window.location.origin);
+    if (url.origin !== window.location.origin) return raw;
+    if (url.pathname === '/drive/bff/v1' || url.pathname.startsWith('/drive/bff/v1/')) return raw;
+    if (!url.pathname.startsWith('/v1/')) return raw;
+    url.pathname = '/drive/bff' + url.pathname;
+    return /^[a-zA-Z][a-zA-Z\d+.-]*:/.test(raw) ? url.href : url.pathname + url.search;
+  }
+  private csrf(): string { return this.mode === 'logto' ? cookie('drive_bff_csrf') : this.csrfToken; }
+  private jsonHeaders(options: RequestInit, csrf: string): Headers {
+    const headers = new Headers(options.headers);
+    if (options.body) headers.set('Content-Type', 'application/json');
+    if (csrf && options.method && !['GET', 'HEAD', 'OPTIONS'].includes(options.method.toUpperCase())) headers.set('X-CSRF-Token', csrf);
+    if (this.mode === 'logto') {
+      headers.delete('Authorization');
+      headers.delete('Cookie');
+    }
+    return headers;
+  }
   async request<T>(path: string, options: RequestInit = {}): Promise<T> {
     if (!path.startsWith('/v1/') || path.startsWith('//')) throw new Error('无效 API 路径');
-    const headers = new Headers(options.headers);
-    headers.set('Authorization', `Bearer ${await this.token()}`);
-    if (options.body) headers.set('Content-Type', 'application/json');
-    if (this.csrfToken && options.method && !['GET', 'HEAD'].includes(options.method)) headers.set('X-CSRF-Token', this.csrfToken);
-    const response = await fetch(path, { ...options, headers, credentials: 'include', cache: 'no-store', referrerPolicy: 'no-referrer' });
+    const csrf = this.csrf();
+    const headers = this.jsonHeaders(options, csrf);
+    if (this.mode === 'keycloak') headers.set('Authorization', `Bearer ${await this.token!()}`);
+    const response = await fetch(this.mode === 'logto' ? '/drive/bff' + path : path, {
+      ...options, headers, credentials: this.credentials, cache: 'no-store', referrerPolicy: 'no-referrer',
+    });
     if (!response.ok) {
+      if (this.mode === 'logto' && response.status === 401) this.onUnauthorized?.();
       const body = await response.json().catch(() => ({}));
       throw new APIError(response.status, body.error ?? body, response.headers.get('Retry-After'));
     }
@@ -55,15 +102,28 @@ export class API {
   patch<T>(path: string, value: unknown) { return this.request<T>(path, { method: 'PATCH', body: JSON.stringify(value) }); }
   delete<T>(path: string, value: unknown) { return this.request<T>(path, { method: 'DELETE', body: JSON.stringify(value) }); }
   async binary(path: string, signal?: AbortSignal): Promise<Response> {
-    const url = controlledURL(path);
-    const result = await fetch(url, { headers: { Authorization: `Bearer ${await this.token()}` }, credentials: 'include', referrerPolicy: 'no-referrer', cache: 'no-store', signal });
+    const url = controlledURL(this.proxyURL(path));
+    const headers: Record<string, string> = this.mode === 'keycloak' ? { Authorization: `Bearer ${await this.token!()}` } : {};
+    const result = await fetch(url, { headers, credentials: this.credentials, referrerPolicy: 'no-referrer', cache: 'no-store', signal });
     if (!result.ok) {
+      if (this.mode === 'logto' && result.status === 401) this.onUnauthorized?.();
       const body = await result.json().catch(() => ({}));
       throw new APIError(result.status, body.error ?? body);
     }
     return result;
   }
-  async authHeader(): Promise<Record<string, string>> { return { Authorization: `Bearer ${await this.token()}` }; }
+  async authHeader(): Promise<Record<string, string>> {
+    if (this.mode === 'logto') return {};
+    return { Authorization: `Bearer ${await this.token!()}` };
+  }
+  async unsafeHeaders(): Promise<Record<string, string>> {
+    const headers = await this.authHeader();
+    if (this.mode === 'logto') {
+      const csrf = this.csrf();
+      if (csrf) headers['X-CSRF-Token'] = csrf;
+    }
+    return headers;
+  }
 }
 export function query(params: Record<string, string | number | null | undefined>): string {
   const p = new URLSearchParams();

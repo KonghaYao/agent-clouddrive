@@ -110,6 +110,9 @@ func TestStrictJWTValidationAndLiveDisable(t *testing.T) {
 			t.Errorf("accepted invalid %s: %v", field, e)
 		}
 	}
+	if _, e := f.k.ValidateToken(ctx, raw, ports.TokenRequirements{RequireOrganization: true}); !errors.Is(e, ports.ErrUnauthorized) {
+		t.Fatal("Keycloak must fail closed for organization requirements")
+	}
 	bad := strings.Split(raw, ".")
 	bad[2] = "AAAAAAAA"
 	if _, e = f.k.ValidateToken(ctx, strings.Join(bad, "."), ports.TokenRequirements{}); !errors.Is(e, ports.ErrUnauthorized) {

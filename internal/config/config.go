@@ -2,6 +2,8 @@
 package config
 
 import (
+	"bytes"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"net"
@@ -44,6 +46,25 @@ type Config struct {
 	OCISServiceAudience     string
 	OCISServiceScopes       []string
 	JobCredentialTTL        time.Duration
+
+	// Optional Logto Web BFF. Disabled by default; when disabled the v1
+	// Keycloak path is unchanged. When enabled all fields below are required
+	// and validated fail-closed before the listener starts.
+	BFFEnabled               bool
+	AuthProvider             string
+	BFFIssuer                string
+	BFFPublicURL             string
+	BFFClientID              string
+	BFFClientSecret          string
+	BFFRedirectURI           string
+	BFFAudience              string
+	BFFAPIUpstream           string
+	BFFPostLogoutRedirectURI string
+	BFFScopes                []string
+	BFFSessionKey            []byte
+	BFFSessionTTL            time.Duration
+	BFFTransactionTTL        time.Duration
+	BFFInsecureCookie        bool
 
 	// External write credentials are a separate, independently verified
 	// capability. They are never used for background jobs or inbound auth.
@@ -129,6 +150,128 @@ func positive(v, d int64) int64 {
 func httpBaseURL(raw string) bool {
 	u, e := url.Parse(raw)
 	return e == nil && (u.Scheme == "http" || u.Scheme == "https") && u.Host != "" && u.User == nil && u.RawQuery == "" && u.Fragment == ""
+}
+func truthy(name string) bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv(name))) {
+	case "1", "true", "yes":
+		return true
+	}
+	return false
+}
+func loopbackHost(host string) bool {
+	host = strings.Trim(host, "[]")
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+func secureBFFURL(raw string, allowLoopbackHTTP bool) bool {
+	u, e := url.Parse(raw)
+	if e != nil || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+		return false
+	}
+	if u.Scheme == "https" {
+		return true
+	}
+	return allowLoopbackHTTP && u.Scheme == "http" && loopbackHost(u.Hostname())
+}
+func bffOriginURL(raw string, allowLoopbackHTTP bool) bool {
+	u, e := url.Parse(raw)
+	return e == nil && (u.Path == "" || u.Path == "/") && secureBFFURL(raw, allowLoopbackHTTP)
+}
+func privateHTTPOrigin(raw string) bool {
+	u, e := url.Parse(raw)
+	if e != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || (u.Path != "" && u.Path != "/") {
+		return false
+	}
+	host := u.Hostname()
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && (ip.IsLoopback() || ip.IsPrivate())
+}
+
+func defaultBFFUpstream(listen string) (string, error) {
+	host, port, e := net.SplitHostPort(listen)
+	if e != nil || port == "" {
+		return "", errors.New("cannot derive DRIVE_BFF_API_UPSTREAM from DRIVE_LISTEN; set it explicitly to a loopback/private origin")
+	}
+	if host == "" || host == "0.0.0.0" || host == "::" {
+		host = "127.0.0.1"
+	}
+	return "http://" + net.JoinHostPort(host, port), nil
+}
+
+func bffSecretBytes() ([]byte, error) {
+	if p := os.Getenv("DRIVE_BFF_SESSION_KEY_FILE"); p != "" {
+		b, e := os.ReadFile(p)
+		if e != nil {
+			return nil, e
+		}
+		b = bytes.TrimRight(b, "\r\n")
+		return b, nil
+	}
+	return []byte(os.Getenv("DRIVE_BFF_SESSION_KEY")), nil
+}
+func decodeBFFSessionKey(raw []byte) ([]byte, error) {
+	if len(raw) == 32 {
+		return raw, nil
+	}
+	text := strings.TrimSpace(string(raw))
+	for _, encoding := range []*base64.Encoding{
+		base64.StdEncoding, base64.RawStdEncoding, base64.URLEncoding, base64.RawURLEncoding,
+	} {
+		if decoded, e := encoding.DecodeString(text); e == nil && len(decoded) == 32 {
+			return decoded, nil
+		}
+	}
+	return nil, errors.New("DRIVE_BFF_SESSION_KEY must be exactly 32 bytes (raw or base64)")
+}
+
+type bffCredentialsFile struct {
+	ClientID     string `json:"client_id"`
+	ClientSecret string `json:"client_secret"`
+	Apps         map[string]struct {
+		ClientID     string `json:"client_id"`
+		ClientSecret string `json:"client_secret"`
+	} `json:"apps"`
+}
+
+func loadBFFCredentials() (string, string, error) {
+	clientID := os.Getenv("DRIVE_BFF_CLIENT_ID")
+	clientSecret, e := Secret("DRIVE_BFF_CLIENT_SECRET")
+	if e != nil {
+		return "", "", e
+	}
+	if p := os.Getenv("DRIVE_BFF_CREDENTIALS_FILE"); p != "" {
+		b, e := os.ReadFile(p)
+		if e != nil {
+			return "", "", e
+		}
+		if len(b) > 64<<10 {
+			return "", "", errors.New("DRIVE_BFF_CREDENTIALS_FILE is too large")
+		}
+		var data bffCredentialsFile
+		if json.Unmarshal(b, &data) != nil {
+			return "", "", errors.New("DRIVE_BFF_CREDENTIALS_FILE must be JSON")
+		}
+		web := data.Apps["web"]
+		if clientID == "" {
+			clientID = data.ClientID
+			if clientID == "" {
+				clientID = web.ClientID
+			}
+		}
+		if clientSecret == "" {
+			clientSecret = data.ClientSecret
+			if clientSecret == "" {
+				clientSecret = web.ClientSecret
+			}
+		}
+	}
+	return clientID, clientSecret, nil
 }
 func parseMasterKeys() (map[string]string, error) {
 	raw, e := Secret("DRIVE_MASTER_KEYS")
@@ -318,6 +461,97 @@ func Load() (Config, error) {
 	c.MeiliKey, e = Secret("DRIVE_MEILI_API_KEY")
 	if e != nil {
 		return c, e
+	}
+	provider := env("DRIVE_AUTH_PROVIDER", "keycloak")
+	bffFlag := truthy("DRIVE_BFF_ENABLED")
+	if provider != "keycloak" && provider != "logto" {
+		return c, errors.New("DRIVE_AUTH_PROVIDER must be keycloak or logto")
+	}
+	if bffFlag {
+		if os.Getenv("DRIVE_AUTH_PROVIDER") != "" && provider != "logto" {
+			return c, errors.New("DRIVE_BFF_ENABLED=1 requires DRIVE_AUTH_PROVIDER=logto")
+		}
+		provider = "logto"
+	}
+	c.AuthProvider = provider
+	c.BFFEnabled = bffFlag || provider == "logto"
+	if c.BFFEnabled {
+		c.BFFInsecureCookie = truthy("DRIVE_BFF_INSECURE_COOKIE")
+		allowHTTP := c.BFFInsecureCookie
+		c.BFFIssuer = strings.TrimRight(env("DRIVE_BFF_ISSUER", ""), "/")
+		c.BFFPublicURL = strings.TrimRight(env("DRIVE_BFF_PUBLIC_URL", c.PublicURL), "/")
+		if !secureBFFURL(c.BFFIssuer, allowHTTP) {
+			return c, errors.New("DRIVE_BFF_ISSUER must be an https URL (http is allowed only for loopback tests with DRIVE_BFF_INSECURE_COOKIE=1)")
+		}
+		if !bffOriginURL(c.BFFPublicURL, allowHTTP) {
+			return c, errors.New("DRIVE_BFF_PUBLIC_URL must be an https origin without credentials, query or fragment")
+		}
+		if c.BFFInsecureCookie {
+			u, _ := url.Parse(c.BFFPublicURL)
+			if u.Scheme != "http" || !loopbackHost(u.Hostname()) {
+				return c, errors.New("DRIVE_BFF_INSECURE_COOKIE is allowed only for a loopback http public URL")
+			}
+		}
+		expectedRedirect := c.BFFPublicURL + "/drive/auth/callback"
+		c.BFFRedirectURI = env("DRIVE_BFF_REDIRECT_URI", expectedRedirect)
+		if c.BFFRedirectURI != expectedRedirect || !secureBFFURL(c.BFFRedirectURI, allowHTTP) {
+			return c, errors.New("DRIVE_BFF_REDIRECT_URI must equal <DRIVE_BFF_PUBLIC_URL>/drive/auth/callback")
+		}
+		c.BFFAudience = env("DRIVE_BFF_API_AUDIENCE", "")
+		if c.BFFAudience == "" || !secureBFFURL(c.BFFAudience, allowHTTP) {
+			return c, errors.New("DRIVE_BFF_API_AUDIENCE must be an absolute https URL")
+		}
+		c.BFFAPIUpstream = strings.TrimRight(env("DRIVE_BFF_API_UPSTREAM", ""), "/")
+		if c.BFFAPIUpstream == "" {
+			derived, e := defaultBFFUpstream(c.Listen)
+			if e != nil {
+				return c, e
+			}
+			c.BFFAPIUpstream = derived
+		}
+		if !privateHTTPOrigin(c.BFFAPIUpstream) {
+			return c, errors.New("DRIVE_BFF_API_UPSTREAM must be a loopback or private-network http(s) origin without path or credentials")
+		}
+		c.BFFPostLogoutRedirectURI = env("DRIVE_BFF_POST_LOGOUT_REDIRECT_URI", c.BFFPublicURL+"/drive/")
+		if !secureBFFURL(c.BFFPostLogoutRedirectURI, allowHTTP) {
+			return c, errors.New("DRIVE_BFF_POST_LOGOUT_REDIRECT_URI must be an absolute https URL")
+		}
+		c.BFFClientID, c.BFFClientSecret, e = loadBFFCredentials()
+		if e != nil {
+			return c, e
+		}
+		if c.BFFClientID == "" || c.BFFClientSecret == "" {
+			return c, errors.New("DRIVE_BFF_CLIENT_ID and DRIVE_BFF_CLIENT_SECRET (or DRIVE_BFF_CREDENTIALS_FILE) are required when the BFF is enabled")
+		}
+		if len(c.BFFClientID) > 256 || strings.ContainsAny(c.BFFClientID, "\x00\r\n\t") || len(c.BFFClientSecret) > 4096 {
+			return c, errors.New("DRIVE_BFF_CLIENT_ID or DRIVE_BFF_CLIENT_SECRET is invalid")
+		}
+		c.BFFScopes = scopeList("DRIVE_BFF_SCOPES", "openid profile email offline_access "+defaultDriveScopes)
+		hasOpenID := false
+		for _, scope := range c.BFFScopes {
+			if scope == "openid" {
+				hasOpenID = true
+			}
+		}
+		if !hasOpenID {
+			return c, errors.New("DRIVE_BFF_SCOPES must contain openid")
+		}
+		c.BFFSessionTTL = time.Duration(positive(integer("DRIVE_BFF_SESSION_TTL_SECONDS", 28800), 28800)) * time.Second
+		c.BFFTransactionTTL = time.Duration(positive(integer("DRIVE_BFF_TRANSACTION_TTL_SECONDS", 600), 600)) * time.Second
+		if c.BFFSessionTTL < 5*time.Minute || c.BFFSessionTTL > 30*24*time.Hour {
+			return c, errors.New("DRIVE_BFF_SESSION_TTL_SECONDS must be between 300 and 2592000")
+		}
+		if c.BFFTransactionTTL < time.Minute || c.BFFTransactionTTL > time.Hour || c.BFFTransactionTTL >= c.BFFSessionTTL {
+			return c, errors.New("DRIVE_BFF_TRANSACTION_TTL_SECONDS must be between 60 and 3600 and shorter than the session TTL")
+		}
+		key, e := bffSecretBytes()
+		if e != nil {
+			return c, e
+		}
+		c.BFFSessionKey, e = decodeBFFSessionKey(key)
+		if e != nil {
+			return c, e
+		}
 	}
 	if c.DatabaseURL == "" {
 		return c, errors.New("DRIVE_DATABASE_URL is required")

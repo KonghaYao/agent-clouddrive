@@ -13,6 +13,7 @@ import (
 	"github.com/agentclouddrive/agent-clouddrive/internal/adapters/search"
 	"github.com/agentclouddrive/agent-clouddrive/internal/application"
 	"github.com/agentclouddrive/agent-clouddrive/internal/application/core"
+	"github.com/agentclouddrive/agent-clouddrive/internal/bff"
 	"github.com/agentclouddrive/agent-clouddrive/internal/config"
 	"github.com/agentclouddrive/agent-clouddrive/internal/ports"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -27,6 +28,26 @@ func env(k, d string) string {
 	}
 	return d
 }
+
+func newHTTPClient() (*http.Client, error) {
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	if p := os.Getenv("DRIVE_CA_CERT_FILE"); p != "" {
+		pem, e := os.ReadFile(p)
+		if e != nil {
+			return nil, e
+		}
+		roots, e := x509.SystemCertPool()
+		if e != nil {
+			roots = x509.NewCertPool()
+		}
+		if !roots.AppendCertsFromPEM(pem) {
+			return nil, errors.New("invalid DRIVE_CA_CERT_FILE")
+		}
+		transport.TLSClientConfig = &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS12}
+	}
+	return &http.Client{Transport: transport, Timeout: 0}, nil
+}
+
 func Open(ctx context.Context) (*application.Service, func(), error) {
 	cfg, e := config.Load()
 	if e != nil {
@@ -41,24 +62,11 @@ func Open(ctx context.Context) (*application.Service, func(), error) {
 		closeFn()
 		return nil, nil, e
 	}
-	transport := http.DefaultTransport.(*http.Transport).Clone()
-	if p := os.Getenv("DRIVE_CA_CERT_FILE"); p != "" {
-		pem, e := os.ReadFile(p)
-		if e != nil {
-			closeFn()
-			return nil, nil, e
-		}
-		roots, e := x509.SystemCertPool()
-		if e != nil {
-			roots = x509.NewCertPool()
-		}
-		if !roots.AppendCertsFromPEM(pem) {
-			closeFn()
-			return nil, nil, errors.New("invalid DRIVE_CA_CERT_FILE")
-		}
-		transport.TLSClientConfig = &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS12}
+	client, e := newHTTPClient()
+	if e != nil {
+		closeFn()
+		return nil, nil, e
 	}
-	client := &http.Client{Transport: transport, Timeout: 0}
 	original, e := ocis.New(ocis.Config{URL: cfg.OCISURL, Instance: cfg.OCISURL, InstanceAliases: []string{cfg.SpaceProvisionerNativeInstance}, Client: client, MaxUploadChunkBytes: 100 << 20, VerifiedRevisionRead: cfg.AllowUnverifiedOCIS, VerifiedMoveHistory: cfg.AllowUnverifiedOCIS, VerifiedConditionalOverwrite: cfg.AllowUnverifiedOCIS})
 	if e != nil {
 		closeFn()
@@ -168,4 +176,59 @@ func Open(ctx context.Context) (*application.Service, func(), error) {
 	}
 	svc := &application.Service{DB: pool, Config: cfg, Original: original, Artifacts: artifacts, Identity: identityPort, Search: index, Converter: conv, Preview: preview, Delegation: delegationConfig, MasterKeyStatus: core.NewMasterKeyStatusCache(), SpaceProvisioner: spaceProvisioner}
 	return svc, closeFn, nil
+}
+
+// OpenAPI opens the application and, only when DRIVE_BFF_ENABLED/AuthProvider
+// enables it, constructs the optional Logto BFF. Other commands continue to use
+// Open and never initialize browser-session infrastructure.
+func OpenAPI(ctx context.Context) (*application.Service, *bff.Service, func(), error) {
+	svc, closeFn, e := Open(ctx)
+	if e != nil {
+		return nil, nil, nil, e
+	}
+	if !svc.Config.BFFEnabled {
+		return svc, nil, closeFn, nil
+	}
+	client, e := newHTTPClient()
+	if e != nil {
+		closeFn()
+		return nil, nil, nil, e
+	}
+	provider, e := identity.NewLogto(identity.LogtoConfig{
+		Issuer:       svc.Config.BFFIssuer,
+		ClientID:     svc.Config.BFFClientID,
+		ClientSecret: svc.Config.BFFClientSecret,
+		Audience:     svc.Config.BFFAudience,
+		RedirectURI:  svc.Config.BFFRedirectURI,
+		Scopes:       svc.Config.BFFScopes,
+		Client:       client,
+	})
+	if e != nil {
+		closeFn()
+		return nil, nil, nil, e
+	}
+	store, e := bff.NewPostgresStore(svc.DB)
+	if e != nil {
+		closeFn()
+		return nil, nil, nil, e
+	}
+	browser, e := bff.New(bff.Config{
+		Issuer:                svc.Config.BFFIssuer,
+		ClientID:              svc.Config.BFFClientID,
+		ClientSecret:          svc.Config.BFFClientSecret,
+		RedirectURI:           svc.Config.BFFRedirectURI,
+		Audience:              svc.Config.BFFAudience,
+		PublicURL:             svc.Config.BFFPublicURL,
+		PostLogoutRedirectURI: svc.Config.BFFPostLogoutRedirectURI,
+		Scopes:                svc.Config.BFFScopes,
+		SessionTTL:            svc.Config.BFFSessionTTL,
+		TransactionTTL:        svc.Config.BFFTransactionTTL,
+		SessionKey:            svc.Config.BFFSessionKey,
+		InsecureCookie:        svc.Config.BFFInsecureCookie,
+	}, provider, store)
+	if e != nil {
+		closeFn()
+		return nil, nil, nil, e
+	}
+	return svc, browser, closeFn, nil
 }

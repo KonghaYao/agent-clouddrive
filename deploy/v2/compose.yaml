@@ -1,0 +1,233 @@
+# Agent CloudDrive 2.0 foundation.
+#
+# This Compose project is intentionally separate from deploy/compose (v1).
+# It starts PostgreSQL and Logto OSS only; the CloudDrive 2.0 Web/API services
+# do not exist yet. The gateway uses variable upstreams, so it can start and
+# return 502 for /drive/ and /v2 until those services are added.
+#
+# Run deploy/v2/setup.py first: it creates .env, DB URL secrets, a TLS
+# certificate/key pair and generated/nginx.conf. No secret is stored here.
+
+name: agent-clouddrive-v2
+
+services:
+  postgres:
+    image: postgres:17.11-alpine@sha256:eee6c6e1b0894fa4fe0075eb054af9fd1cf39a35321c2d4110626cfe506411fb
+    restart: unless-stopped
+    networks: [backend]
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-clouddrive}
+      POSTGRES_USER: ${POSTGRES_USER:-clouddrive}
+      POSTGRES_PASSWORD_FILE: /run/secrets/postgres_password
+      LOGTO_DB_NAME: ${LOGTO_DB_NAME:-logto}
+      LOGTO_DB_USER: ${LOGTO_DB_USER:-logto}
+    secrets: [postgres_password, logto_db_password]
+    volumes:
+      - postgres-v2:/var/lib/postgresql/data
+      - ./postgres/init.sh:/docker-entrypoint-initdb.d/10-logto.sh:ro
+    command:
+      - postgres
+      - -c
+      - log_statement=none
+      - -c
+      - log_min_error_statement=panic
+      - -c
+      - log_parameter_max_length=0
+      - -c
+      - log_parameter_max_length_on_error=0
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - 'pg_isready -U "$${POSTGRES_USER}" -d "$${POSTGRES_DB}"'
+      interval: 10s
+      timeout: 5s
+      retries: 12
+
+  logto:
+    image: svhd/logto:1.46.0@sha256:d5e208ce705cbcf7c79ddba421216eb65413d0b0531aa658fb22a4ba659be983
+    restart: unless-stopped
+    init: true
+    networks: [backend]
+    # The image's own entrypoint is "npm run start"; override it so the
+    # idempotent seed (--swe) runs before every boot. DB_URL is read from a
+    # file secret and is never placed in Compose environment or logs.
+    entrypoint: [/bin/sh, -ec]
+    command:
+      - |
+        export DB_URL="$$(cat /run/secrets/logto_db_url)"
+        npm run cli db seed -- --swe
+        exec npm start
+    environment:
+      NODE_ENV: production
+      ENDPOINT: ${DRIVE_PUBLIC_URL:-https://drive.example.com}
+      # Logto Core (3001) and Admin Console/Management API (3002) stay on the
+      # private network. ADMIN_ENDPOINT must match the URL operators use after
+      # an SSH tunnel or private admin ingress; see .env.example.
+      ADMIN_ENDPOINT: ${LOGTO_ADMIN_ENDPOINT:-http://localhost:3002}
+      TRUST_PROXY_HEADER: "1"
+      PORT: "3001"
+      ADMIN_PORT: "3002"
+    ports:
+      # Host-loopback only. The public gateway does not proxy 3002 or /api.
+      - "${LOGTO_BIND_ADDRESS:-127.0.0.1}:${LOGTO_CORE_PORT:-3001}:3001"
+      - "${LOGTO_BIND_ADDRESS:-127.0.0.1}:${LOGTO_ADMIN_PORT:-3002}:3002"
+    secrets: [logto_db_url]
+    depends_on:
+      postgres: {condition: service_healthy}
+    security_opt: [no-new-privileges:true]
+    healthcheck:
+      test:
+        - CMD
+        - node
+        - -e
+        - "fetch('http://127.0.0.1:3001/api/status').then(r=>process.exit(r.status===204?0:1)).catch(()=>process.exit(1))"
+      interval: 10s
+      timeout: 5s
+      retries: 30
+      start_period: 30s
+
+  gateway:
+    image: nginx:1.28.0-alpine@sha256:30f1c0d78e0ad60901648be663a710bdadf19e4c10ac6782c235200619158284
+    restart: unless-stopped
+    networks: [edge, backend]
+    ports:
+      - "${GATEWAY_BIND_ADDRESS:-0.0.0.0}:${GATEWAY_HTTP_PORT:-80}:80"
+      - "${GATEWAY_BIND_ADDRESS:-0.0.0.0}:${GATEWAY_HTTPS_PORT:-443}:443"
+    volumes:
+      - ./generated/nginx.conf:/etc/nginx/nginx.conf:ro
+    secrets: [tls_certificate, tls_private_key]
+    depends_on:
+      logto: {condition: service_healthy}
+    security_opt: [no-new-privileges:true]
+
+  # ---------------------------------------------------------------------
+  # Independent CloudDrive 2.0 data plane. These services are private-only:
+  # none publishes a host port. They use v2-only names, volumes and secrets,
+  # so v1 and v2 can run side by side without sharing state.
+  # ---------------------------------------------------------------------
+
+  init-volumes-v2:
+    image: busybox:1.37.0@sha256:bdf57e528e45e4433820e045b29b4597825a1c9e38353532d90a01445013f82e
+    restart: "no"
+    network_mode: none
+    user: "0:0"
+    command: [sh, -ec, "chown 10001:10001 /rustfs-v2 /rustfs-logs-v2"]
+    volumes:
+      - rustfs-v2:/rustfs-v2
+      - rustfs-logs-v2:/rustfs-logs-v2
+
+  rustfs-v2:
+    image: rustfs/rustfs:1.0.3@sha256:9ca9559533b537d10482fe923288b676ad08f92a7069d9a17327fbae3cab688b
+    restart: unless-stopped
+    networks: [backend]
+    entrypoint: [/bin/sh, -ec]
+    command:
+      - 'export RUSTFS_ACCESS_KEY="$$(cat /run/secrets/v2_s3_access_key)"; export RUSTFS_SECRET_KEY="$$(cat /run/secrets/v2_s3_secret_key)"; exec /usr/bin/rustfs /data'
+    environment:
+      RUSTFS_ADDRESS: :9000
+      RUSTFS_CONSOLE_ENABLE: "false"
+      RUSTFS_OBS_LOGGER_LEVEL: error
+      RUSTFS_OBS_LOG_DIRECTORY: /logs
+    secrets: [v2_s3_access_key, v2_s3_secret_key]
+    volumes:
+      - rustfs-v2:/data
+      - rustfs-logs-v2:/logs
+    depends_on:
+      init-volumes-v2: {condition: service_completed_successfully}
+    healthcheck:
+      test: [CMD, curl, -fsS, http://127.0.0.1:9000/health]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+
+  s3-init-v2:
+    image: python:3.12.12-slim-bookworm@sha256:593bd06efe90efa80dc4eee3948be7c0fde4134606dd40d8dd8dbcade98e669c
+    restart: "no"
+    networks: [backend]
+    entrypoint: [python, /init.py]
+    environment:
+      DRIVE_S3_ENDPOINT: ${DRIVE_V2_S3_ENDPOINT:-http://rustfs-v2:9000}
+      DRIVE_S3_REGION: ${DRIVE_V2_S3_REGION:-us-east-1}
+      DRIVE_S3_BUCKET: ${DRIVE_V2_S3_BUCKET:-drive-v2}
+      DRIVE_S3_ACCESS_KEY_FILE: /run/secrets/v2_s3_access_key
+      DRIVE_S3_SECRET_KEY_FILE: /run/secrets/v2_s3_secret_key
+    volumes:
+      - ./rustfs/init_bucket.py:/init.py:ro
+    secrets: [v2_s3_access_key, v2_s3_secret_key]
+    depends_on:
+      rustfs-v2: {condition: service_healthy}
+
+  meilisearch-v2:
+    image: getmeili/meilisearch:v1.55.0@sha256:ff546679970126f8822e15d1b6a06bfbff1f2ce2e43f810cfb5258012f92de5c
+    restart: unless-stopped
+    networks: [backend]
+    # The CloudDrive 2.0 indexer owns index creation/settings. The index name
+    # is DRIVE_V2_MEILI_INDEX (drive-v2) and is intentionally not shared with
+    # the v1 "clouddrive" index.
+    entrypoint: [/bin/sh, -ec]
+    command:
+      - 'export MEILI_MASTER_KEY="$$(cat /run/secrets/v2_meili_master_key)"; exec /bin/meilisearch'
+    environment:
+      MEILI_ENV: production
+      MEILI_NO_ANALYTICS: "true"
+      MEILI_DB_PATH: /meili_data
+      MEILI_LOG_LEVEL: WARN
+    secrets: [v2_meili_master_key]
+    volumes:
+      - meili-v2:/meili_data
+    healthcheck:
+      test: [CMD, wget, -q, -O, /dev/null, http://127.0.0.1:7700/health]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+
+  nats-v2:
+    image: nats:2.15.1-alpine@sha256:7ae34c25dfd6fe2e01c6483eabef20d796690fdcac6c4d94ca780a6cf9877fde
+    restart: unless-stopped
+    networks: [backend]
+    # The worker owns JetStream stream creation. The v2 contract is
+    # DRIVE_V2_NATS_STREAM=DRIVE_V2 on DRIVE_V2_NATS_SUBJECT_PREFIX=drive.v2;
+    # v1 uses the separate CLOUDDRIVE stream.
+    entrypoint: [/bin/sh, -ec]
+    command:
+      - 'export NATS_TOKEN="$$(cat /run/secrets/v2_nats_token)"; exec nats-server -c /etc/nats/nats.conf'
+    secrets: [v2_nats_token]
+    volumes:
+      - nats-v2:/data
+      - ./nats/nats.conf:/etc/nats/nats.conf:ro
+    healthcheck:
+      test: [CMD, wget, -q, -O, /dev/null, http://127.0.0.1:8222/healthz]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+
+networks:
+  edge:
+  backend:
+
+volumes:
+  postgres-v2:
+  rustfs-v2:
+  rustfs-logs-v2:
+  meili-v2:
+  nats-v2:
+
+secrets:
+  postgres_password:
+    file: ./secrets/postgres_password
+  logto_db_password:
+    file: ./secrets/logto_db_password
+  logto_db_url:
+    file: ./secrets/logto_db_url
+  tls_certificate:
+    file: ./secrets/tls_certificate
+  tls_private_key:
+    file: ./secrets/tls_private_key
+  v2_s3_access_key:
+    file: ./secrets/v2_s3_access_key
+  v2_s3_secret_key:
+    file: ./secrets/v2_s3_secret_key
+  v2_meili_master_key:
+    file: ./secrets/v2_meili_master_key
+  v2_nats_token:
+    file: ./secrets/v2_nats_token
