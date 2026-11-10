@@ -9,6 +9,7 @@ import (
 	"github.com/agentclouddrive/agent-clouddrive/internal/adapters/converters"
 	"github.com/agentclouddrive/agent-clouddrive/internal/adapters/delegation"
 	"github.com/agentclouddrive/agent-clouddrive/internal/adapters/identity"
+	"github.com/agentclouddrive/agent-clouddrive/internal/adapters/localoriginal"
 	"github.com/agentclouddrive/agent-clouddrive/internal/adapters/ocis"
 	"github.com/agentclouddrive/agent-clouddrive/internal/adapters/search"
 	"github.com/agentclouddrive/agent-clouddrive/internal/application"
@@ -49,10 +50,14 @@ func newHTTPClient() (*http.Client, error) {
 }
 
 func Open(ctx context.Context) (*application.Service, func(), error) {
-	cfg, e := config.Load()
+	cfg, e := config.LoadService()
 	if e != nil {
 		return nil, nil, e
 	}
+	return openWithConfig(ctx, cfg)
+}
+
+func openWithConfig(ctx context.Context, cfg config.Config) (*application.Service, func(), error) {
 	pool, e := pgxpool.New(ctx, cfg.DatabaseURL)
 	if e != nil {
 		return nil, nil, e
@@ -67,12 +72,12 @@ func Open(ctx context.Context) (*application.Service, func(), error) {
 		closeFn()
 		return nil, nil, e
 	}
-	original, e := ocis.New(ocis.Config{URL: cfg.OCISURL, Instance: cfg.OCISURL, InstanceAliases: []string{cfg.SpaceProvisionerNativeInstance}, Client: client, MaxUploadChunkBytes: 100 << 20, VerifiedRevisionRead: cfg.AllowUnverifiedOCIS, VerifiedMoveHistory: cfg.AllowUnverifiedOCIS, VerifiedConditionalOverwrite: cfg.AllowUnverifiedOCIS})
-	if e != nil {
-		closeFn()
-		return nil, nil, e
+	var original ports.OriginalStore
+	if cfg.LocalOriginalStore {
+		original, e = localoriginal.New(localoriginal.Config{Root: cfg.LocalOriginalRoot, Instance: cfg.OCISURL, MaxUploadChunkBytes: 100 << 20})
+	} else {
+		original, e = ocis.New(ocis.Config{URL: cfg.OCISURL, Instance: cfg.OCISURL, InstanceAliases: []string{cfg.SpaceProvisionerNativeInstance}, Client: client, MaxUploadChunkBytes: 100 << 20, VerifiedRevisionRead: cfg.AllowUnverifiedOCIS, VerifiedMoveHistory: cfg.AllowUnverifiedOCIS, VerifiedConditionalOverwrite: cfg.AllowUnverifiedOCIS})
 	}
-	creds, e := identity.LoadServiceCredentials(os.Getenv("DRIVE_IDENTITY_SERVICE_CREDENTIAL_FILE"))
 	if e != nil {
 		closeFn()
 		return nil, nil, e
@@ -112,10 +117,37 @@ func Open(ctx context.Context) (*application.Service, func(), error) {
 		closeFn()
 		return nil, nil, errors.New("external writes enabled without a configured write service credential or allowed issuer")
 	}
-	ident, e := identity.NewKeycloak(identity.Config{Issuer: cfg.OIDCIssuer, Audience: cfg.Audience, Resource: cfg.MCPURL, JWKSURL: os.Getenv("DRIVE_OIDC_JWKS_URL"), AdminURL: os.Getenv("DRIVE_KEYCLOAK_ADMIN_URL"), TokenURL: os.Getenv("DRIVE_OIDC_TOKEN_URL"), ServiceClientID: creds.ClientID, ServiceClientSecret: creds.ClientSecret, ExchangeClientID: creds.ExchangeClientID, ExchangeClientSecret: creds.ExchangeClientSecret, OCISAudience: cfg.OCISAudience, DelegationVerified: os.Getenv("DRIVE_DELEGATION_VERIFIED") == "true", Client: client})
-	if e != nil {
-		closeFn()
-		return nil, nil, e
+	// v1 Keycloak identity is built only for the Keycloak provider. A Logto
+	// deployment never requires Keycloak credentials or a service-account file.
+	var identityPort ports.IdentityAdapter
+	var delegationConfig *application.DelegationConfig
+	if cfg.AuthProvider != "logto" {
+		creds, e := identity.LoadServiceCredentials(os.Getenv("DRIVE_IDENTITY_SERVICE_CREDENTIAL_FILE"))
+		if e != nil {
+			closeFn()
+			return nil, nil, e
+		}
+		ident, e := identity.NewKeycloak(identity.Config{Issuer: cfg.OIDCIssuer, Audience: cfg.Audience, Resource: cfg.MCPURL, JWKSURL: os.Getenv("DRIVE_OIDC_JWKS_URL"), AdminURL: os.Getenv("DRIVE_KEYCLOAK_ADMIN_URL"), TokenURL: os.Getenv("DRIVE_OIDC_TOKEN_URL"), ServiceClientID: creds.ClientID, ServiceClientSecret: creds.ClientSecret, ExchangeClientID: creds.ExchangeClientID, ExchangeClientSecret: creds.ExchangeClientSecret, OCISAudience: cfg.OCISAudience, DelegationVerified: os.Getenv("DRIVE_DELEGATION_VERIFIED") == "true", Client: client})
+		if e != nil {
+			closeFn()
+			return nil, nil, e
+		}
+		identityPort = ident
+		if keyFile := cfg.DelegationKeyFile; keyFile != "" {
+			key, e := os.ReadFile(keyFile)
+			if e != nil {
+				closeFn()
+				return nil, nil, e
+			}
+			tokenURL := env("DRIVE_OIDC_TOKEN_URL", cfg.OIDCIssuer+"/protocol/openid-connect/token")
+			wrapped, e := delegation.New(delegation.Config{Base: ident, DB: pool, Issuer: cfg.OIDCIssuer, TokenURL: tokenURL, ClientID: creds.BackgroundClientID, ClientSecret: creds.BackgroundClientSecret, Key: key, Client: client, Verified: os.Getenv("DRIVE_DELEGATION_VERIFIED") == "true", JobCredentialMode: cfg.JobCredentialMode, JobCredentialProvider: jobProvider, WriteCredential: writeProvider, ExternalWriteIssuers: externalWriteIssuers, ExternalWriteEnabled: cfg.ExternalWriteEnabled})
+			if e != nil {
+				closeFn()
+				return nil, nil, e
+			}
+			identityPort = wrapped
+			delegationConfig = &application.DelegationConfig{ClientID: creds.BackgroundClientID, ClientSecret: creds.BackgroundClientSecret, AuthorizationURL: cfg.OIDCIssuer + "/protocol/openid-connect/auth", TokenURL: tokenURL, CallbackURL: cfg.PublicURL + "/v1/delegation/callback", Key: key, HTTP: client}
+		}
 	}
 	var artifacts ports.ArtifactStore
 	if cfg.StorageMode == "local" {
@@ -157,24 +189,15 @@ func Open(ctx context.Context) (*application.Service, func(), error) {
 		closeFn()
 		return nil, nil, e
 	}
-	var identityPort ports.IdentityAdapter = ident
-	var delegationConfig *application.DelegationConfig
-	if keyFile := cfg.DelegationKeyFile; keyFile != "" {
-		key, e := os.ReadFile(keyFile)
-		if e != nil {
-			closeFn()
-			return nil, nil, e
-		}
-		tokenURL := env("DRIVE_OIDC_TOKEN_URL", cfg.OIDCIssuer+"/protocol/openid-connect/token")
-		wrapped, e := delegation.New(delegation.Config{Base: ident, DB: pool, Issuer: cfg.OIDCIssuer, TokenURL: tokenURL, ClientID: creds.BackgroundClientID, ClientSecret: creds.BackgroundClientSecret, Key: key, Client: client, Verified: os.Getenv("DRIVE_DELEGATION_VERIFIED") == "true", JobCredentialMode: cfg.JobCredentialMode, JobCredentialProvider: jobProvider, WriteCredential: writeProvider, ExternalWriteIssuers: externalWriteIssuers, ExternalWriteEnabled: cfg.ExternalWriteEnabled})
-		if e != nil {
-			closeFn()
-			return nil, nil, e
-		}
-		identityPort = wrapped
-		delegationConfig = &application.DelegationConfig{ClientID: creds.BackgroundClientID, ClientSecret: creds.BackgroundClientSecret, AuthorizationURL: cfg.OIDCIssuer + "/protocol/openid-connect/auth", TokenURL: tokenURL, CallbackURL: cfg.PublicURL + "/v1/delegation/callback", Key: key, HTTP: client}
-	}
 	svc := &application.Service{DB: pool, Config: cfg, Original: original, Artifacts: artifacts, Identity: identityPort, Search: index, Converter: conv, Preview: preview, Delegation: delegationConfig, MasterKeyStatus: core.NewMasterKeyStatusCache(), SpaceProvisioner: spaceProvisioner}
+	if cfg.AuthProvider == "logto" && cfg.BFFIssuer != "" && cfg.BFFAudience != "" {
+		apiIdentity, er := identity.NewLogtoAPI(identity.LogtoConfig{Issuer: cfg.BFFIssuer, Audience: cfg.BFFAudience, Client: client, LocalCredential: cfg.LocalOriginalStore})
+		if er != nil {
+			closeFn()
+			return nil, nil, er
+		}
+		svc.V2Identity = apiIdentity
+	}
 	return svc, closeFn, nil
 }
 
@@ -182,7 +205,11 @@ func Open(ctx context.Context) (*application.Service, func(), error) {
 // enables it, constructs the optional Logto BFF. Other commands continue to use
 // Open and never initialize browser-session infrastructure.
 func OpenAPI(ctx context.Context) (*application.Service, *bff.Service, func(), error) {
-	svc, closeFn, e := Open(ctx)
+	cfg, e := config.Load()
+	if e != nil {
+		return nil, nil, nil, e
+	}
+	svc, closeFn, e := openWithConfig(ctx, cfg)
 	if e != nil {
 		return nil, nil, nil, e
 	}
@@ -212,6 +239,17 @@ func OpenAPI(ctx context.Context) (*application.Service, *bff.Service, func(), e
 		closeFn()
 		return nil, nil, nil, e
 	}
+	provisioner, e := identity.NewManagement(identity.ManagementConfig{
+		URL:          svc.Config.LogtoManagementURL,
+		Resource:     svc.Config.LogtoManagementResource,
+		ClientID:     svc.Config.LogtoManagementClientID,
+		ClientSecret: svc.Config.LogtoManagementClientSecret,
+		Client:       client,
+	})
+	if e != nil {
+		closeFn()
+		return nil, nil, nil, e
+	}
 	browser, e := bff.New(bff.Config{
 		Issuer:                svc.Config.BFFIssuer,
 		ClientID:              svc.Config.BFFClientID,
@@ -225,6 +263,8 @@ func OpenAPI(ctx context.Context) (*application.Service, *bff.Service, func(), e
 		TransactionTTL:        svc.Config.BFFTransactionTTL,
 		SessionKey:            svc.Config.BFFSessionKey,
 		InsecureCookie:        svc.Config.BFFInsecureCookie,
+		OrganizationScoped:    true,
+		Provisioner:           provisioner,
 	}, provider, store)
 	if e != nil {
 		closeFn()

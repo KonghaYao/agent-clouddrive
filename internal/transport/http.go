@@ -70,12 +70,15 @@ func (a *API) masterKeyRequest(bearer, keyID, onBehalfOf, sourceIP, route string
 	return application.MasterKeyAuth{Bearer: bearer, KeyID: keyID, OnBehalfOf: onBehalfOf, RemoteIP: sourceIP, Route: route}, true
 }
 func (a *API) actor(ctx context.Context, c *app.RequestContext) (application.Actor, error) {
+	route := string(c.Path())
+	if route == "/v2" || strings.HasPrefix(route, "/v2/") {
+		return a.actorV2(ctx, c)
+	}
 	h := string(c.GetHeader("Authorization"))
 	if !strings.HasPrefix(h, "Bearer ") {
 		return application.Actor{}, domain.NewError(domain.Unauthenticated, "bearer token required")
 	}
 	bearer := strings.TrimPrefix(h, "Bearer ")
-	route := string(c.Path())
 	source := a.sourceIP(c.RemoteAddr().String(), func(k string) string { return string(c.GetHeader(k)) })
 	if in, ok := a.masterKeyRequest(bearer, string(c.GetHeader("X-Key-Id")), string(c.GetHeader("X-On-Behalf-Of")), source, route); ok {
 		in.ReadOnly = route == "/v1/feedback"
@@ -85,6 +88,14 @@ func (a *API) actor(ctx context.Context, c *app.RequestContext) (application.Act
 		return a.Service.AuthenticateReadOnly(ctx, bearer, false)
 	}
 	return a.Service.Authenticate(ctx, bearer, false)
+}
+
+func (a *API) actorV2(ctx context.Context, c *app.RequestContext) (application.Actor, error) {
+	h := string(c.GetHeader("Authorization"))
+	if !strings.HasPrefix(h, "Bearer ") {
+		return application.Actor{}, domain.NewError(domain.Unauthenticated, "bearer token required")
+	}
+	return a.Service.AuthenticateV2(ctx, strings.TrimPrefix(h, "Bearer "))
 }
 func readInput(c *app.RequestContext) (application.Object, error) {
 	in := application.Object{}
@@ -135,7 +146,17 @@ func (a *API) route(name, param, key string) app.HandlerFunc {
 			in[key] = c.Param(param)
 		}
 		if name == "approve_share" {
-			if !a.origin(string(c.GetHeader("Origin"))) || !a.Service.VerifySession(ctx, actor, string(c.Cookie("drive_session")), string(c.GetHeader("X-CSRF-Token"))) {
+			route := string(c.Path())
+			if strings.HasPrefix(route, "/v2") {
+				// The BFF proxy already verified the session cookie and CSRF
+				// header before forwarding. It proves that fact with a
+				// short-lived HMAC bound to this exact method and path; a
+				// public client cannot forge it.
+				if a.BFF == nil || !a.BFF.VerifyInteractiveProof(string(c.Method()), route, string(c.GetHeader(bff.InteractiveProofHeader))) {
+					fail(c, domain.NewError(domain.ConfirmationRequired, "interactive session confirmation required"))
+					return
+				}
+			} else if !a.origin(string(c.GetHeader("Origin"))) || !a.Service.VerifySession(ctx, actor, string(c.Cookie("drive_session")), string(c.GetHeader("X-CSRF-Token"))) {
 				fail(c, domain.NewError(domain.ConfirmationRequired, "interactive session and CSRF confirmation required"))
 				return
 			}
@@ -219,9 +240,13 @@ func (a *API) Server() *server.Hertz {
 		c.SetCookie("drive_session", session, 1800, "/", "", protocol.CookieSameSiteStrictMode, strings.HasPrefix(a.Service.Config.PublicURL, "https:"), true)
 		c.JSON(200, out)
 	})
-	for _, r := range []struct{ method, path, name, param, key string }{
-		{"GET", "/v1/admin/jobs", "admin_jobs", "", ""}, {"GET", "/v1/admin/feedback", "admin_feedback", "", ""}, {"GET", "/v1/delegation/status", "delegation_status", "", ""}, {"GET", "/v1/me", "me", "", ""}, {"GET", "/v1/files", "list", "", ""}, {"GET", "/v1/files/:id", "stat", "id", "file_id"}, {"POST", "/v1/directories", "mkdir", "", ""}, {"PATCH", "/v1/files/:id/location", "move", "id", "file_id"}, {"POST", "/v1/uploads", "begin_upload", "", ""}, {"POST", "/v1/uploads/:id/finalize", "finish_upload", "id", "upload_id"}, {"POST", "/v1/uploads/:id/abandon", "abandon_upload", "id", "upload_id"}, {"GET", "/v1/operations/:id", "operation", "id", "operation_id"}, {"GET", "/v1/files/:id/versions", "versions", "id", "file_id"}, {"GET", "/v1/files/:id/markdown", "markdown", "id", "file_id"}, {"POST", "/v1/files/:id/conversions", "reconvert", "id", "file_id"}, {"POST", "/v1/search", "search", "", ""}, {"DELETE", "/v1/files/:id", "delete", "id", "file_id"}, {"GET", "/v1/trash", "trash", "", ""}, {"POST", "/v1/trash/:id/restore", "restore", "id", "trash_id"}, {"POST", "/v1/batches", "batch", "", ""}, {"POST", "/v1/share-requests", "request_share", "", ""}, {"GET", "/v1/share-requests", "share_requests", "", ""}, {"GET", "/v1/share-requests/:id", "share_request", "id", "request_id"}, {"POST", "/v1/share-requests/:id/approve", "approve_share", "id", "request_id"}, {"GET", "/v1/shares", "shares", "", ""}, {"POST", "/v1/shares/:id/revoke", "revoke_share", "id", "share_id"}, {"GET", "/v1/shared-with-me", "shared", "", ""}, {"POST", "/v1/feedback", "feedback", "", ""}} {
-		h.Handle(r.method, r.path, a.route(r.name, r.param, r.key))
+	type routeSpec struct{ method, suffix, name, param, key string }
+	routes := []routeSpec{
+		{"GET", "/admin/jobs", "admin_jobs", "", ""}, {"GET", "/admin/feedback", "admin_feedback", "", ""}, {"GET", "/delegation/status", "delegation_status", "", ""}, {"GET", "/me", "me", "", ""}, {"GET", "/files", "list", "", ""}, {"GET", "/files/:id", "stat", "id", "file_id"}, {"POST", "/directories", "mkdir", "", ""}, {"PATCH", "/files/:id/location", "move", "id", "file_id"}, {"POST", "/uploads", "begin_upload", "", ""}, {"POST", "/uploads/:id/finalize", "finish_upload", "id", "upload_id"}, {"POST", "/uploads/:id/abandon", "abandon_upload", "id", "upload_id"}, {"GET", "/operations/:id", "operation", "id", "operation_id"}, {"GET", "/files/:id/versions", "versions", "id", "file_id"}, {"GET", "/files/:id/markdown", "markdown", "id", "file_id"}, {"POST", "/files/:id/conversions", "reconvert", "id", "file_id"}, {"POST", "/search", "search", "", ""}, {"DELETE", "/files/:id", "delete", "id", "file_id"}, {"GET", "/trash", "trash", "", ""}, {"POST", "/trash/:id/restore", "restore", "id", "trash_id"}, {"POST", "/batches", "batch", "", ""}, {"POST", "/share-requests", "request_share", "", ""}, {"GET", "/share-requests", "share_requests", "", ""}, {"GET", "/share-requests/:id", "share_request", "id", "request_id"}, {"POST", "/share-requests/:id/approve", "approve_share", "id", "request_id"}, {"GET", "/shares", "shares", "", ""}, {"POST", "/shares/:id/revoke", "revoke_share", "id", "share_id"}, {"GET", "/shared-with-me", "shared", "", ""}, {"POST", "/feedback", "feedback", "", ""},
+	}
+	for _, r := range routes {
+		h.Handle(r.method, "/v1"+r.suffix, a.route(r.name, r.param, r.key))
+		h.Handle(r.method, "/v2"+r.suffix, a.route(r.name, r.param, r.key))
 	}
 	h.POST("/v1/delegation/start", func(ctx context.Context, c *app.RequestContext) {
 		if !a.origin(string(c.GetHeader("Origin"))) {
@@ -257,22 +282,24 @@ func (a *API) Server() *server.Hertz {
 		c.SetCookie("drive_delegation", "", -1, "/v1/delegation", "", protocol.CookieSameSiteLaxMode, strings.HasPrefix(a.Service.Config.PublicURL, "https:"), true)
 		c.Redirect(303, []byte(strings.TrimRight(a.Service.Config.PublicURL, "/")+"/?delegation=enabled"))
 	})
-	h.GET("/v1/files/:id/content", a.content)
-	h.GET("/v1/audit/files/:id/versions", a.auditVersions)
-	h.GET("/v1/audit/files/:id/content", a.auditContent)
-	h.GET("/v1/audit/files/:id/markdown", a.auditMarkdown)
-	h.GET("/v1/audit/files/:id/artifacts/:artifact/assets/:asset", a.auditAsset)
-	h.GET("/v1/download/:token", a.ticket)
-	h.GET("/v1/artifacts/:id/assets/:asset", a.asset)
-	h.HEAD("/v1/tus/:id", a.tus)
-	h.PATCH("/v1/tus/:id", a.tus)
-	h.OPTIONS("/v1/tus/:id", func(_ context.Context, c *app.RequestContext) {
-		c.Header("Tus-Resumable", "1.0.0")
-		c.Header("Tus-Version", "1.0.0")
-		c.Status(204)
-	})
-	h.GET("/v1/preview/:id", a.preview)
-	h.GET("/v1/preview/:id/pages/:page", a.previewPage)
+	for _, prefix := range []string{"/v1", "/v2"} {
+		h.GET(prefix+"/files/:id/content", a.content)
+		h.GET(prefix+"/audit/files/:id/versions", a.auditVersions)
+		h.GET(prefix+"/audit/files/:id/content", a.auditContent)
+		h.GET(prefix+"/audit/files/:id/markdown", a.auditMarkdown)
+		h.GET(prefix+"/audit/files/:id/artifacts/:artifact/assets/:asset", a.auditAsset)
+		h.GET(prefix+"/download/:token", a.ticket)
+		h.GET(prefix+"/artifacts/:id/assets/:asset", a.asset)
+		h.HEAD(prefix+"/tus/:id", a.tus)
+		h.PATCH(prefix+"/tus/:id", a.tus)
+		h.OPTIONS(prefix+"/tus/:id", func(_ context.Context, c *app.RequestContext) {
+			c.Header("Tus-Resumable", "1.0.0")
+			c.Header("Tus-Version", "1.0.0")
+			c.Status(204)
+		})
+		h.GET(prefix+"/preview/:id", a.preview)
+		h.GET(prefix+"/preview/:id/pages/:page", a.previewPage)
+	}
 	h.GET("/s/:token", a.publicPreview)
 	h.GET("/s/:token/pages/:page", a.previewPage)
 	return h

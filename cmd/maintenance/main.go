@@ -16,7 +16,7 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	if len(os.Args) > 1 && os.Args[1] == "migrate" {
-		cfg, e := config.Load()
+		cfg, e := config.LoadService()
 		if e != nil {
 			log.Fatal("database config missing")
 		}

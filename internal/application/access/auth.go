@@ -21,6 +21,33 @@ func (s *Service) Authenticate(ctx context.Context, bearer string, agent bool) (
 func (s *Service) AuthenticateReadOnly(ctx context.Context, bearer string, agent bool) (core.Actor, error) {
 	return s.authenticate(ctx, bearer, agent, true)
 }
+
+// AuthenticateV2 accepts only an organization-scoped Logto Drive API JWT.
+// Keycloak tokens, master keys and tokens without an organization never enter
+// this path.
+func (s *Service) AuthenticateV2(ctx context.Context, bearer string) (core.Actor, error) {
+	var a core.Actor
+	if s.d.V2Identity == nil || s.d.Config.BFFIssuer == "" || s.d.Config.BFFAudience == "" || bearer == "" {
+		return a, domain.NewError(domain.Unauthenticated, "valid Logto organization token required")
+	}
+	sub, e := s.d.V2Identity.ValidateToken(ctx, bearer, ports.TokenRequirements{
+		Resource: s.d.Config.BFFAudience, RequireOrganization: true,
+	})
+	if e != nil {
+		if errors.Is(e, ports.ErrUnavailable) || errors.Is(e, ports.ErrUnverified) {
+			return a, core.Dependency()
+		}
+		return a, domain.NewError(domain.Unauthenticated, "invalid token")
+	}
+	status, e := s.d.V2Identity.SubjectStatus(ctx, sub.Issuer, sub.Subject)
+	if e != nil {
+		return a, core.Dependency()
+	}
+	if !status.Enabled {
+		return a, domain.NewError(domain.AccessDenied, "account disabled")
+	}
+	return s.finishAuthentication(ctx, sub, bearer, false, false, true)
+}
 func (s *Service) authenticate(ctx context.Context, bearer string, agent, readOnly bool) (core.Actor, error) {
 	var a core.Actor
 	if s.d.Identity == nil || bearer == "" {
@@ -47,7 +74,7 @@ func (s *Service) authenticate(ctx context.Context, bearer string, agent, readOn
 		s.disableIdentity(ctx, sub, readOnly)
 		return a, domain.NewError(domain.AccessDenied, "account disabled")
 	}
-	return s.finishAuthentication(ctx, sub, bearer, agent, readOnly)
+	return s.finishAuthentication(ctx, sub, bearer, agent, readOnly, false)
 }
 
 // disableIdentity revokes local access after an authoritative identity source
@@ -62,7 +89,7 @@ func (s *Service) disableIdentity(ctx context.Context, sub ports.Subject, readOn
 
 // finishAuthentication runs the identity-independent principal, quota and actor
 // projection shared by OIDC and trusted master-key authentication.
-func (s *Service) finishAuthentication(ctx context.Context, sub ports.Subject, token string, agent, readOnly bool) (core.Actor, error) {
+func (s *Service) finishAuthentication(ctx context.Context, sub ports.Subject, token string, agent, readOnly, v2 bool) (core.Actor, error) {
 	var a core.Actor
 	var pid, local string
 	e := s.d.DB.QueryRow(ctx, `SELECT id::text,status FROM principals WHERE issuer=$1 AND subject=$2`, sub.Issuer, sub.Subject).Scan(&pid, &local)
@@ -93,7 +120,11 @@ func (s *Service) finishAuthentication(ctx context.Context, sub ports.Subject, t
 	}
 
 	typ := domain.ActorUser
-	if agent || sub.ClientID != s.d.Config.WebClientID {
+	webClient := sub.ClientID == s.d.Config.WebClientID
+	if v2 && s.d.Config.BFFClientID != "" && sub.ClientID == s.d.Config.BFFClientID {
+		webClient = true
+	}
+	if agent || !webClient {
 		typ = domain.ActorAgent
 	}
 	a = core.Actor{Principal: domain.Principal{ID: pid, Type: typ, Active: true, StatusVerified: true, Scopes: domain.ParseScopes(strings.Join(sub.Scopes, " "))}, Subject: sub, Token: token}

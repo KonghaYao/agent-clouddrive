@@ -15,6 +15,7 @@ type Querier interface {
 	// Calls below are atomic, but upload admission should wrap begin + session + reserve
 	// in ONE pgx transaction, so a failed quota check does not leave a locked file.
 	BeginFileOperation(ctx context.Context, arg BeginFileOperationParams) (FileOperation, error)
+	BindBFFPersonalOrganization(ctx context.Context, arg BindBFFPersonalOrganizationParams) error
 	BindNativeUpload(ctx context.Context, arg BindNativeUploadParams) (UploadSession, error)
 	ClaimBatchLease(ctx context.Context, arg ClaimBatchLeaseParams) (BatchOperation, error)
 	ClaimConversionJob(ctx context.Context, arg ClaimConversionJobParams) (ConversionJob, error)
@@ -50,6 +51,7 @@ type Querier interface {
 	GetActiveShareGrant(ctx context.Context, id pgtype.UUID) (ShareGrant, error)
 	GetArtifactForGeneration(ctx context.Context, arg GetArtifactForGenerationParams) (ArtifactSet, error)
 	GetArtifactSet(ctx context.Context, id pgtype.UUID) (ArtifactSet, error)
+	GetBFFPersonalOrganization(ctx context.Context, arg GetBFFPersonalOrganizationParams) (string, error)
 	GetBFFSession(ctx context.Context, sessionHash []byte) (BffSession, error)
 	GetBFFSessionForUpdate(ctx context.Context, sessionHash []byte) (BffSession, error)
 	GetConversionJob(ctx context.Context, id pgtype.UUID) (ConversionJob, error)
@@ -80,6 +82,7 @@ type Querier interface {
 	ListPageResults(ctx context.Context, jobID pgtype.UUID) ([]ConversionPageResult, error)
 	ListSubtree(ctx context.Context, id pgtype.UUID) ([]ListSubtreeRow, error)
 	ListTrashEntries(ctx context.Context, ownerID pgtype.UUID) ([]TrashEntry, error)
+	LockBFFPersonalOrganization(ctx context.Context, arg LockBFFPersonalOrganizationParams) error
 	LockFile(ctx context.Context, id pgtype.UUID) (File, error)
 	MarkArtifactIndexed(ctx context.Context, arg MarkArtifactIndexedParams) (int64, error)
 	MarkOutboxPublished(ctx context.Context, arg MarkOutboxPublishedParams) (int64, error)

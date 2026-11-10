@@ -284,9 +284,9 @@ func TestLogtoAuthorizationAndTokenExchange(t *testing.T) {
 func TestLogtoRefreshGrant(t *testing.T) {
 	f := newLogtoFixture(t)
 	l := f.newLogto(t)
-	tokens, e := l.Refresh(context.Background(), "refresh-token")
+	tokens, e := l.Refresh(context.Background(), "refresh-token", "org-1")
 	if e != nil || tokens.AccessToken != "access-token" || f.lastForm.Get("grant_type") != "refresh_token" ||
-		f.lastForm.Get("refresh_token") != "refresh-token" || f.lastForm.Get("resource") != "https://drive.test/v2" {
+		f.lastForm.Get("refresh_token") != "refresh-token" || f.lastForm.Get("resource") != "https://drive.test/v2" || f.lastForm.Get("organization_id") != "org-1" {
 		t.Fatalf("refresh failed: %+v form=%v err=%v", tokens, f.lastForm, e)
 	}
 	if f.lastForm.Get("client_secret") != "" {
@@ -322,5 +322,46 @@ func TestLogtoRevokeAndEndSession(t *testing.T) {
 	end, e := l.EndSessionURL("id-token", "https://drive.test/drive/", "state")
 	if e != nil || !strings.HasPrefix(end, f.server.URL+"/oidc/session/end?") {
 		t.Fatalf("end session URL wrong: %q %v", end, e)
+	}
+}
+
+func TestLogtoAPIRequiresOrganizationAndDriveAudience(t *testing.T) {
+	f := newLogtoFixture(t)
+	api, e := NewLogtoAPI(LogtoConfig{
+		Issuer: f.server.URL + "/oidc", Audience: "https://drive.test/v2",
+		CacheTTL: time.Hour, Now: func() time.Time { return f.now },
+	})
+	if e != nil {
+		t.Fatal(e)
+	}
+	valid := f.sign(f.kid, f.claims())
+	subject, e := api.ValidateToken(context.Background(), valid, ports.TokenRequirements{
+		Resource: "https://drive.test/v2", Scopes: []string{"drive.read"}, RequireOrganization: true,
+	})
+	if e != nil || subject.OrganizationID != "org-1" {
+		t.Fatalf("valid organization token rejected: %+v %v", subject, e)
+	}
+	for name, change := range map[string]map[string]any{
+		"wrong-audience":  {"aud": []string{"https://wrong.test/v2"}},
+		"no-organization": {"organization_id": ""},
+		"wrong-scope":     {"scope": "drive.read"},
+		"expired":         {"exp": f.now.Unix() - 60},
+	} {
+		t.Run(name, func(t *testing.T) {
+			claims := f.claims()
+			for key, value := range change {
+				claims[key] = value
+			}
+			_, e := api.ValidateToken(context.Background(), f.sign(f.kid, claims), ports.TokenRequirements{
+				Resource: "https://drive.test/v2", Scopes: []string{"drive.read", "drive.write"}, RequireOrganization: true,
+			})
+			if !errors.Is(e, ports.ErrUnauthorized) {
+				t.Fatalf("%s accepted: %v", name, e)
+			}
+		})
+	}
+	tampered := valid[:len(valid)-4] + "AAAA"
+	if _, e := api.ValidateToken(context.Background(), tampered, ports.TokenRequirements{Resource: "https://drive.test/v2", RequireOrganization: true}); !errors.Is(e, ports.ErrUnauthorized) {
+		t.Fatalf("tampered token accepted: %v", e)
 	}
 }

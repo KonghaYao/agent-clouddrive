@@ -16,6 +16,7 @@ on the host; Docker Compose mounts file secrets read-only into containers.
 from __future__ import annotations
 
 import argparse
+import base64
 import hashlib
 import os
 from pathlib import Path
@@ -100,6 +101,15 @@ def ensure_random(path: Path, length: int = 48) -> str:
     value = secrets.token_urlsafe(length)
     write_if_changed(path, value + "\n", 0o600)
     return value
+
+
+def ensure_session_key(path: Path) -> None:
+    """Create the 32-byte BFF AES key as base64 text (0600)."""
+    if path.exists():
+        path.chmod(0o600)
+        return
+    value = base64.urlsafe_b64encode(secrets.token_bytes(32)).decode("ascii")
+    write_if_changed(path, value + "\n", 0o600)
 
 
 def database_url(user: str, password: str, database: str, host: str) -> str:
@@ -258,6 +268,7 @@ def main() -> int:
     # (s3_access_key/meili_master_key/nats_token) and are never placed in .env.
     for name in ("v2_s3_access_key", "v2_s3_secret_key", "v2_meili_master_key", "v2_nats_token"):
         ensure_random(secret_dir / name, 32)
+    ensure_session_key(secret_dir / "bff_session_key")
 
     certificate = secret_dir / "tls_certificate"
     private_key = secret_dir / "tls_private_key"
@@ -290,6 +301,7 @@ def main() -> int:
         "DRIVE_WEB_UPSTREAM": web,
         "DRIVE_API_UPSTREAM": api,
         "DRIVE_AGENT_REDIRECT_URI": agent_redirect,
+        "DRIVE_BFF_SESSION_KEY_FILE": str(secret_dir / "bff_session_key"),
         "LOGTO_MANAGEMENT_URL": management_url,
         "LOGTO_MANAGEMENT_RESOURCE": args.management_resource,
         "DRIVE_INTERNAL_AUDIENCE": args.internal_audience,

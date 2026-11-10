@@ -185,6 +185,10 @@ type TokenSet struct {
 	IDToken      string    `json:"-"`
 	TokenType    string    `json:"token_type"`
 	ExpiresAt    time.Time `json:"expires_at"`
+	// Scopes is populated by the issuer adapter from the access token. It is
+	// never serialized; callers use it to fail closed when an organization
+	// token lacks the configured Drive scopes.
+	Scopes []string `json:"-"`
 }
 
 // AuditCapability 只能由显式审核入口构造，vault 必须重新验证持久授权。

@@ -74,8 +74,8 @@ func proxyTargetPath(original string) (string, bool) {
 	if suffix != "" && !strings.HasPrefix(suffix, "/") {
 		return "", false
 	}
-	clean := path.Clean("/v1" + suffix)
-	if clean != "/v1" && !strings.HasPrefix(clean, "/v1/") {
+	clean := path.Clean("/v2" + suffix)
+	if clean != "/v2" && !strings.HasPrefix(clean, "/v2/") {
 		return "", false
 	}
 	return clean, true
@@ -130,6 +130,9 @@ func (p *bffProxy) serve(ctx context.Context, c *app.RequestContext) {
 	}
 	// Client Authorization, cookies and CSRF are never forwarded.
 	request.Header.Set("Authorization", "Bearer "+token)
+	if method == http.MethodPost && strings.HasSuffix(targetPath, "/approve") {
+		request.Header.Set(bff.InteractiveProofHeader, p.api.BFF.InteractiveProof(method, targetPath))
+	}
 	request.Host = p.upstream.Host
 	response, e := p.client.Do(request)
 	if e != nil {

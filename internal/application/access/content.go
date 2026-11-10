@@ -26,7 +26,11 @@ func (s *Service) originalVersion(ctx context.Context, owner ports.Subject, subj
 	if e = json.Unmarshal(b, &ref); e != nil {
 		return ports.Content{}, e
 	}
-	cred, e := s.d.Identity.DelegatedCredential(ctx, ports.DelegationRequest{Subject: owner, SubjectToken: subjectToken, Audience: s.d.Config.OCISAudience, Source: ref, Audit: audit})
+	identity := s.identityFor(owner)
+	if identity == nil {
+		return ports.Content{}, core.Dependency()
+	}
+	cred, e := identity.DelegatedCredential(ctx, ports.DelegationRequest{Subject: owner, SubjectToken: subjectToken, Audience: s.d.Config.OCISAudience, Source: ref, Audit: audit})
 	if e != nil {
 		return ports.Content{}, e
 	}

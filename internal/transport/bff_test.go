@@ -54,7 +54,7 @@ func (p *bffTestProvider) ValidateIDToken(_ context.Context, _ string, nonce str
 	}
 	return p.subject, nil
 }
-func (p *bffTestProvider) Refresh(_ context.Context, token string) (ports.TokenSet, error) {
+func (p *bffTestProvider) Refresh(_ context.Context, token, organizationID string) (ports.TokenSet, error) {
 	p.refreshCalls++
 	p.refreshed = append(p.refreshed, token)
 	return p.refresh, nil
@@ -334,13 +334,13 @@ func (p *proxyCapture) serve(w http.ResponseWriter, r *http.Request) {
 	p.contentType = r.Header.Get("Content-Type")
 	p.mu.Unlock()
 	switch r.URL.Path {
-	case "/v1/fail":
+	case "/v2/fail":
 		w.WriteHeader(http.StatusInternalServerError)
 		_, _ = w.Write([]byte("upstream secret body"))
-	case "/v1/redirect":
+	case "/v2/redirect":
 		w.Header().Set("Location", "https://evil.example")
 		w.WriteHeader(http.StatusFound)
-	case "/v1/unauthorized":
+	case "/v2/unauthorized":
 		w.WriteHeader(http.StatusUnauthorized)
 	default:
 		w.Header().Set("Content-Type", "application/json")
@@ -405,7 +405,7 @@ func TestBFFProxyForwardsRequestAndInjectsToken(t *testing.T) {
 		t.Fatal("upstream Set-Cookie was forwarded")
 	}
 	got := capture.snapshot()
-	if got.calls != 1 || got.method != "GET" || got.path != "/v1/echo" || got.query != "limit=2&x=a" ||
+	if got.calls != 1 || got.method != "GET" || got.path != "/v2/echo" || got.query != "limit=2&x=a" ||
 		got.auth != "Bearer access-secret" || got.cookie != "" || got.csrf != "" {
 		t.Fatalf("upstream request wrong: %+v", got)
 	}

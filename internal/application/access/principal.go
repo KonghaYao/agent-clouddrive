@@ -11,10 +11,20 @@ import (
 )
 
 func (s *Service) Credential(ctx context.Context, a core.Actor, source ports.RevisionRef) (ports.Credential, error) {
-	if s.d.Identity == nil {
+	identity := s.identityFor(a.Subject)
+	if identity == nil {
 		return ports.Credential{}, core.Dependency()
 	}
-	return s.d.Identity.DelegatedCredential(ctx, ports.DelegationRequest{Subject: a.Subject, SubjectToken: a.Token, Audience: s.d.Config.OCISAudience, Source: source})
+	return identity.DelegatedCredential(ctx, ports.DelegationRequest{Subject: a.Subject, SubjectToken: a.Token, Audience: s.d.Config.OCISAudience, Source: source})
+}
+
+// identityFor routes Logto organization subjects to the v2 identity adapter
+// while preserving the v1 Keycloak path for every other issuer.
+func (s *Service) identityFor(subject ports.Subject) ports.IdentityAdapter {
+	if s.d.V2Identity != nil && s.d.Config.BFFIssuer != "" && subject.Issuer == s.d.Config.BFFIssuer {
+		return s.d.V2Identity
+	}
+	return s.d.Identity
 }
 
 // CredentialForWrite selects a user token for interactive OIDC callers, or a
@@ -35,10 +45,11 @@ func (s *Service) CredentialForWrite(ctx context.Context, a core.Actor, source p
 	if !externalWriteIssuerAllowed(s.d.Config.ExternalWriteIssuers, a.Subject.Issuer) {
 		return ports.Credential{}, domain.NewError(domain.AccessDenied, "external writes are not allowed for this issuer")
 	}
-	if s.d.Identity == nil {
+	identity := s.identityFor(a.Subject)
+	if identity == nil {
 		return ports.Credential{}, core.Dependency()
 	}
-	cred, e := s.d.Identity.DelegatedCredential(ctx, ports.DelegationRequest{
+	cred, e := identity.DelegatedCredential(ctx, ports.DelegationRequest{
 		Subject:  a.Subject,
 		Audience: s.d.Config.OCISAudience,
 		Source:   source,

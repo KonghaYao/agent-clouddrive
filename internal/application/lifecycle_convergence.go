@@ -80,7 +80,7 @@ func (s *Service) convergeRetainedTarget(ctx context.Context, op, f Object, fenc
 
 func (s *Service) executeCompensation(ctx context.Context, op, f Object, fence int64, parent ports.ResourceRef, projection Object) (any, error) {
 	lookup, ok := s.Original.(childLookup)
-	if !ok || s.Identity == nil {
+	if !ok || (s.Identity == nil && s.V2Identity == nil) {
 		return nil, dependency()
 	}
 	principal, err := one(ctx, s.DB, `SELECT to_jsonb(p) FROM principals p WHERE id=$1 AND status='active'`, str(f, "owner_id"))
@@ -97,7 +97,7 @@ func (s *Service) executeCompensation(ctx context.Context, op, f Object, fence i
 	if json.Unmarshal(js(intent["source"]), &source) != nil {
 		return nil, dependency()
 	}
-	cred, err := s.Identity.DelegatedCredential(ctx, ports.DelegationRequest{Subject: subject, Audience: s.Config.OCISAudience, Source: ports.RevisionRef{ResourceRef: source}, JobID: str(op, "id")})
+	cred, err := s.delegatedCredential(ctx, ports.DelegationRequest{Subject: subject, Audience: s.Config.OCISAudience, Source: ports.RevisionRef{ResourceRef: source}, JobID: str(op, "id")})
 	if err != nil {
 		return nil, err
 	}

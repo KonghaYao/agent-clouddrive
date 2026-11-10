@@ -29,7 +29,7 @@ class SetupTests(unittest.TestCase):
             secret_names = ("postgres_password", "logto_db_password", "logto_db_url",
                             "clouddrive_db_url", "tls_private_key",
                             "v2_s3_access_key", "v2_s3_secret_key",
-                            "v2_meili_master_key", "v2_nats_token")
+                            "v2_meili_master_key", "v2_nats_token", "bff_session_key")
             before = {name: (path / "secrets" / name).read_bytes() for name in secret_names}
             for name in secret_names:
                 self.assertEqual((path / "secrets" / name).stat().st_mode & 0o777, 0o600)
@@ -55,6 +55,7 @@ class SetupTests(unittest.TestCase):
             env = (path / ".env").read_text()
             self.assertIn("DRIVE_PUBLIC_URL=https://drive.localhost", env)
             self.assertIn("DRIVE_PUBLIC_HOST=drive.localhost", env)
+            self.assertIn("DRIVE_BFF_SESSION_KEY_FILE=" + str((path / "secrets" / "bff_session_key").resolve()), env)
             self.assertIn("LOGTO_DB_USER=logto", env)
             self.assertIn("POSTGRES_USER=clouddrive", env)
             self.assertIn("DRIVE_V2_S3_BUCKET=drive-v2", env)

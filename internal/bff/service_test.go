@@ -37,6 +37,7 @@ type fakeProvider struct {
 	refreshErr    error
 	refreshCalls  int
 	refreshed     []string
+	refreshedOrgs []string
 	refreshDelay  time.Duration
 }
 
@@ -53,9 +54,10 @@ func (f *fakeProvider) ValidateIDToken(_ context.Context, _ string, nonce string
 	f.idNonce = nonce
 	return f.subject, f.idErr
 }
-func (f *fakeProvider) Refresh(_ context.Context, token string) (ports.TokenSet, error) {
+func (f *fakeProvider) Refresh(_ context.Context, token, organizationID string) (ports.TokenSet, error) {
 	f.refreshCalls++
 	f.refreshed = append(f.refreshed, token)
+	f.refreshedOrgs = append(f.refreshedOrgs, organizationID)
 	if f.refreshDelay > 0 {
 		time.Sleep(f.refreshDelay)
 	}
@@ -69,11 +71,49 @@ func (f *fakeProvider) Revoke(_ context.Context, token string) error {
 type memStore struct {
 	mu         sync.Mutex
 	sessions   map[string]Session
+	orgs       map[string]string
 	failCreate bool
 	deletes    int
 }
 
-func newMemStore() *memStore { return &memStore{sessions: map[string]Session{}} }
+func (m *memStore) EnsurePersonalOrganization(_ context.Context, issuer, subject string, ensure func(context.Context) (string, error)) (string, error) {
+	m.mu.Lock()
+	if organizationID, ok := m.orgs[issuer+"\x00"+subject]; ok {
+		m.mu.Unlock()
+		return organizationID, nil
+	}
+	m.mu.Unlock()
+	organizationID, e := ensure(context.Background())
+	if e != nil {
+		return "", e
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.orgs == nil {
+		m.orgs = map[string]string{}
+	}
+	m.orgs[issuer+"\x00"+subject] = organizationID
+	return organizationID, nil
+}
+
+type fakeProvisioner struct {
+	name, description, userID, roleName string
+	organizationID                      string
+	calls                               int
+}
+
+func (p *fakeProvisioner) EnsureOrganization(_ context.Context, name, description, userID, roleName string) (string, error) {
+	p.calls++
+	p.name, p.description, p.userID, p.roleName = name, description, userID, roleName
+	if p.organizationID == "" {
+		return "org-1", nil
+	}
+	return p.organizationID, nil
+}
+
+func newMemStore() *memStore {
+	return &memStore{sessions: map[string]Session{}, orgs: map[string]string{}}
+}
 func (m *memStore) Create(_ context.Context, session Session) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -460,5 +500,137 @@ func TestInvalidateDeletesSession(t *testing.T) {
 	}
 	if len(store.sessions) != 0 {
 		t.Fatal("invalidate did not delete session")
+	}
+}
+
+func TestOrganizationLoginProvisionsAndUsesOrganizationToken(t *testing.T) {
+	now := time.Unix(1800000000, 0)
+	provider := &fakeProvider{
+		authURL:       "https://idp.test/oidc/auth",
+		tokens:        ports.TokenSet{AccessToken: "global-access", RefreshToken: "refresh-secret", IDToken: "id-token", TokenType: "Bearer", ExpiresAt: now.Add(5 * time.Minute)},
+		subject:       ports.Subject{Issuer: "https://idp.test/oidc", Subject: "user-1"},
+		refreshTokens: ports.TokenSet{AccessToken: "organization-access", RefreshToken: "rotated-refresh", TokenType: "Bearer", ExpiresAt: now.Add(5 * time.Minute), Scopes: []string{"drive.read", "drive.write"}},
+	}
+	store, provisioner := newMemStore(), &fakeProvisioner{}
+	cfg := testConfig()
+	cfg.Scopes = append(cfg.Scopes, organizationsScope, "drive.read", "drive.write")
+	cfg.OrganizationScoped = true
+	cfg.Provisioner = provisioner
+	service, e := New(cfg, provider, store)
+	if e != nil {
+		t.Fatal(e)
+	}
+	service.now = func() time.Time { return now }
+	login, tx := beginLogin(t, service, provider)
+	result, e := service.CompleteLogin(context.Background(), login.Cookie, tx.State, "code")
+	if e != nil {
+		t.Fatal(e)
+	}
+	if provisioner.calls != 1 || provisioner.userID != "user-1" || provisioner.roleName != ownerRoleName {
+		t.Fatalf("provisioning inputs wrong: %+v", provisioner)
+	}
+	if provisioner.name == "" || strings.Contains(provisioner.name, "user-1") {
+		t.Fatalf("organization name is not opaque: %q", provisioner.name)
+	}
+	if provider.refreshCalls != 1 || len(provider.refreshedOrgs) != 1 || provider.refreshedOrgs[0] != "org-1" {
+		t.Fatalf("organization refresh not used: calls=%d orgs=%v", provider.refreshCalls, provider.refreshedOrgs)
+	}
+	session := store.sessions[string(sha256Sum(result.SessionID))]
+	if session.OrganizationID != "org-1" {
+		t.Fatalf("session organization missing: %q", session.OrganizationID)
+	}
+	plain, e := service.open(session.AccessTokenEnc, service.sessionAAD(session.Hash))
+	if e != nil || string(plain) != "organization-access" {
+		t.Fatalf("stored token is not organization-scoped: %q %v", plain, e)
+	}
+	if _, e = service.Authorize(context.Background(), result.SessionID, "", false); e != nil {
+		t.Fatalf("authorize failed: %v", e)
+	}
+	// A subsequent refresh must keep requesting the same organization.
+	session.AccessExpiresAt = now
+	store.sessions[string(session.Hash)] = session
+	if _, e = service.Authorize(context.Background(), result.SessionID, "", false); e != nil {
+		t.Fatal(e)
+	}
+	if len(provider.refreshedOrgs) != 2 || provider.refreshedOrgs[1] != "org-1" {
+		t.Fatalf("later refresh lost organization: %v", provider.refreshedOrgs)
+	}
+}
+
+func TestOrganizationLoginFailsClosedWithoutOrganizationToken(t *testing.T) {
+	now := time.Unix(1800000000, 0)
+	provider := &fakeProvider{
+		authURL:    "https://idp.test/oidc/auth",
+		tokens:     ports.TokenSet{AccessToken: "global-access", RefreshToken: "refresh-secret", IDToken: "id-token", TokenType: "Bearer", ExpiresAt: now.Add(5 * time.Minute)},
+		subject:    ports.Subject{Issuer: "https://idp.test/oidc", Subject: "user-1"},
+		refreshErr: errors.New("organization token unavailable"),
+	}
+	store := newMemStore()
+	cfg := testConfig()
+	cfg.Scopes = append(cfg.Scopes, organizationsScope)
+	cfg.OrganizationScoped = true
+	cfg.Provisioner = &fakeProvisioner{}
+	service, e := New(cfg, provider, store)
+	if e != nil {
+		t.Fatal(e)
+	}
+	service.now = func() time.Time { return now }
+	login, tx := beginLogin(t, service, provider)
+	if _, e = service.CompleteLogin(context.Background(), login.Cookie, tx.State, "code"); !errors.Is(e, ErrUnavailable) {
+		t.Fatalf("organization failure was not fail closed: %v", e)
+	}
+	if len(store.sessions) != 0 {
+		t.Fatal("session was created without an organization token")
+	}
+	if len(provider.revoked) == 0 || provider.revoked[0] != "refresh-secret" {
+		t.Fatalf("tokens were not revoked: %v", provider.revoked)
+	}
+}
+
+func TestInteractiveProofIsBoundToMethodPathAndTime(t *testing.T) {
+	service, _, _, now := newFixture(t)
+	proof := service.InteractiveProof("POST", "/v2/share-requests/r/approve")
+	if !service.VerifyInteractiveProof("POST", "/v2/share-requests/r/approve", proof) {
+		t.Fatal("valid proof rejected")
+	}
+	if service.VerifyInteractiveProof("GET", "/v2/share-requests/r/approve", proof) ||
+		service.VerifyInteractiveProof("POST", "/v2/share-requests/other/approve", proof) {
+		t.Fatal("proof accepted for a different request")
+	}
+	service.now = func() time.Time { return now.Add(proofTTL + time.Minute) }
+	if service.VerifyInteractiveProof("POST", "/v2/share-requests/r/approve", proof) {
+		t.Fatal("expired proof accepted")
+	}
+}
+
+func sha256Sum(value string) []byte {
+	sum := sha256.Sum256([]byte(value))
+	return sum[:]
+}
+
+func TestOrganizationLoginRejectsTokenWithoutDriveScopes(t *testing.T) {
+	now := time.Unix(1800000000, 0)
+	provider := &fakeProvider{
+		authURL:       "https://idp.test/oidc/auth",
+		tokens:        ports.TokenSet{AccessToken: "global-access", RefreshToken: "refresh-secret", IDToken: "id-token", TokenType: "Bearer", ExpiresAt: now.Add(5 * time.Minute)},
+		subject:       ports.Subject{Issuer: "https://idp.test/oidc", Subject: "user-1"},
+		refreshTokens: ports.TokenSet{AccessToken: "organization-access", RefreshToken: "rotated-refresh", TokenType: "Bearer", ExpiresAt: now.Add(5 * time.Minute)},
+	}
+	store := newMemStore()
+	cfg := testConfig()
+	cfg.Scopes = append(cfg.Scopes, organizationsScope, "drive.read", "drive.write")
+	cfg.OrganizationScoped = true
+	cfg.Provisioner = &fakeProvisioner{}
+	service, e := New(cfg, provider, store)
+	if e != nil {
+		t.Fatal(e)
+	}
+	service.now = func() time.Time { return now }
+	login, tx := beginLogin(t, service, provider)
+	if _, e = service.CompleteLogin(context.Background(), login.Cookie, tx.State, "code"); !errors.Is(e, ErrOrganizationScope) {
+		t.Fatalf("missing drive scopes were not rejected: %v", e)
+	}
+	if len(store.sessions) != 0 {
+		t.Fatal("session created with an unscoped organization token")
 	}
 }

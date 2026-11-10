@@ -619,10 +619,11 @@ func (s *Service) ReconcileMutations(ctx context.Context) error {
 		if err != nil {
 			continue
 		}
-		if s.Identity == nil {
+		identity := s.identityForIssuer(str(principal, "issuer"))
+		if identity == nil {
 			continue
 		}
-		status, err := s.Identity.SubjectStatus(ctx, str(principal, "issuer"), str(principal, "subject"))
+		status, err := identity.SubjectStatus(ctx, str(principal, "issuer"), str(principal, "subject"))
 		if err != nil || !status.Enabled {
 			continue
 		}
@@ -631,7 +632,7 @@ func (s *Service) ReconcileMutations(ctx context.Context) error {
 		if json.Unmarshal(js(intent["source"]), &source) != nil || json.Unmarshal(js(intent["destination_parent"]), &parent) != nil || source.ResourceID == "" {
 			continue
 		}
-		cred, err := s.Identity.DelegatedCredential(ctx, ports.DelegationRequest{Subject: ports.Subject{Issuer: str(principal, "issuer"), Subject: str(principal, "subject")}, Audience: s.Config.OCISAudience, Source: ports.RevisionRef{ResourceRef: source}, JobID: operationID})
+		cred, err := s.delegatedCredential(ctx, ports.DelegationRequest{Subject: ports.Subject{Issuer: str(principal, "issuer"), Subject: str(principal, "subject")}, Audience: s.Config.OCISAudience, Source: ports.RevisionRef{ResourceRef: source}, JobID: operationID})
 		if err != nil {
 			continue
 		}

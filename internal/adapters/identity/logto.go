@@ -3,8 +3,11 @@ package identity
 import (
 	"context"
 	"crypto"
+	"crypto/ecdsa"
+	"crypto/elliptic"
 	"crypto/rsa"
 	"crypto/sha256"
+	"crypto/sha512"
 	"encoding/base64"
 	"encoding/json"
 	"io"
@@ -27,7 +30,10 @@ type LogtoConfig struct {
 	ClockSkew                                             time.Duration
 	CacheTTL                                              time.Duration
 	Now                                                   func() time.Time
+	LocalCredential                                       bool
 }
+
+const organizationsScope = "urn:logto:scope:organizations"
 
 type logtoEndpoints struct {
 	Authorization, Token, JWKS, Revocation, EndSession string
@@ -87,8 +93,13 @@ type Logto struct {
 	endpointAt time.Time
 
 	keyMu sync.Mutex
-	keys  map[string]*rsa.PublicKey
+	keys  map[string]verificationKey
 	keyAt time.Time
+}
+
+type verificationKey struct {
+	rsa *rsa.PublicKey
+	ec  *ecdsa.PublicKey
 }
 
 func NewLogto(cfg LogtoConfig) (*Logto, error) {
@@ -190,7 +201,7 @@ func (l *Logto) getJSON(ctx context.Context, endpoint string, out any) error {
 	return nil
 }
 
-func (l *Logto) loadKeys(ctx context.Context, force bool) (map[string]*rsa.PublicKey, error) {
+func (l *Logto) loadKeys(ctx context.Context, force bool) (map[string]verificationKey, error) {
 	l.keyMu.Lock()
 	defer l.keyMu.Unlock()
 	if !force && l.keys != nil && l.cfg.Now().Sub(l.keyAt) < l.cfg.CacheTTL {
@@ -206,41 +217,71 @@ func (l *Logto) loadKeys(ctx context.Context, force bool) (map[string]*rsa.Publi
 			Use       string `json:"use"`
 			Algorithm string `json:"alg"`
 			KeyID     string `json:"kid"`
+			Curve     string `json:"crv"`
 			N         string `json:"n"`
 			E         string `json:"e"`
+			X         string `json:"x"`
+			Y         string `json:"y"`
 		} `json:"keys"`
 	}
 	if e = l.getJSON(ctx, ep.JWKS, &jwks); e != nil {
 		return nil, e
 	}
-	keys := map[string]*rsa.PublicKey{}
+	keys := map[string]verificationKey{}
 	for _, key := range jwks.Keys {
-		if key.Type != "RSA" || (key.Use != "" && key.Use != "sig") || (key.Algorithm != "" && key.Algorithm != "RS256") || key.KeyID == "" {
+		if key.KeyID == "" || (key.Use != "" && key.Use != "sig") {
 			continue
 		}
-		n, e := base64.RawURLEncoding.DecodeString(key.N)
-		if e != nil || len(n) == 0 {
-			continue
+		switch key.Type {
+		case "RSA":
+			if key.Algorithm != "" && key.Algorithm != "RS256" {
+				continue
+			}
+			n, e := base64.RawURLEncoding.DecodeString(key.N)
+			if e != nil || len(n) == 0 {
+				continue
+			}
+			ex, e := base64.RawURLEncoding.DecodeString(key.E)
+			if e != nil || len(ex) == 0 || len(ex) > 4 {
+				continue
+			}
+			exponent := 0
+			for _, b := range ex {
+				exponent = exponent*256 + int(b)
+			}
+			if exponent < 3 || exponent%2 == 0 {
+				continue
+			}
+			public := &rsa.PublicKey{N: new(big.Int).SetBytes(n), E: exponent}
+			if public.N.BitLen() < 2048 {
+				continue
+			}
+			if _, exists := keys[key.KeyID]; exists {
+				return nil, ports.ErrIntegrity
+			}
+			keys[key.KeyID] = verificationKey{rsa: public}
+		case "EC":
+			// Logto v1.46 defaults to ES384 / P-384 for OIDC signing.
+			if key.Algorithm != "" && key.Algorithm != "ES384" || key.Curve != "P-384" {
+				continue
+			}
+			x, e := base64.RawURLEncoding.DecodeString(key.X)
+			if e != nil || len(x) == 0 {
+				continue
+			}
+			y, e := base64.RawURLEncoding.DecodeString(key.Y)
+			if e != nil || len(y) == 0 {
+				continue
+			}
+			public := &ecdsa.PublicKey{Curve: elliptic.P384(), X: new(big.Int).SetBytes(x), Y: new(big.Int).SetBytes(y)}
+			if !public.Curve.IsOnCurve(public.X, public.Y) {
+				continue
+			}
+			if _, exists := keys[key.KeyID]; exists {
+				return nil, ports.ErrIntegrity
+			}
+			keys[key.KeyID] = verificationKey{ec: public}
 		}
-		ex, e := base64.RawURLEncoding.DecodeString(key.E)
-		if e != nil || len(ex) == 0 || len(ex) > 4 {
-			continue
-		}
-		exponent := 0
-		for _, b := range ex {
-			exponent = exponent*256 + int(b)
-		}
-		if exponent < 3 || exponent%2 == 0 {
-			continue
-		}
-		public := &rsa.PublicKey{N: new(big.Int).SetBytes(n), E: exponent}
-		if public.N.BitLen() < 2048 {
-			continue
-		}
-		if _, exists := keys[key.KeyID]; exists {
-			return nil, ports.ErrIntegrity
-		}
-		keys[key.KeyID] = public
 	}
 	if len(keys) == 0 {
 		return nil, ports.ErrIntegrity
@@ -269,7 +310,7 @@ func (l *Logto) verify(ctx context.Context, raw string, options logtoVerifyOptio
 		KeyID     string   `json:"kid"`
 		Critical  []string `json:"crit"`
 	}
-	if json.Unmarshal(headerBytes, &header) != nil || header.Algorithm != "RS256" || header.KeyID == "" || len(header.Critical) > 0 {
+	if json.Unmarshal(headerBytes, &header) != nil || (header.Algorithm != "RS256" && header.Algorithm != "ES384") || header.KeyID == "" || len(header.Critical) > 0 {
 		return out, ports.ErrUnauthorized
 	}
 	payload, e := decode(parts[1])
@@ -284,24 +325,41 @@ func (l *Logto) verify(ctx context.Context, raw string, options logtoVerifyOptio
 	if e != nil {
 		return out, e
 	}
-	key := keys[header.KeyID]
-	if key == nil {
+	key, ok := keys[header.KeyID]
+	if !ok {
 		keys, e = l.loadKeys(ctx, true)
 		if e != nil {
 			return out, e
 		}
-		key = keys[header.KeyID]
+		key, ok = keys[header.KeyID]
 	}
-	if key == nil {
+	if !ok {
 		return out, ports.ErrUnauthorized
 	}
 	signature, e := decode(parts[2])
 	if e != nil {
 		return out, ports.ErrUnauthorized
 	}
-	sum := sha256.Sum256([]byte(parts[0] + "." + parts[1]))
-	if rsa.VerifyPKCS1v15(key, crypto.SHA256, sum[:], signature) != nil {
-		return out, ports.ErrUnauthorized
+	signingInput := []byte(parts[0] + "." + parts[1])
+	switch header.Algorithm {
+	case "RS256":
+		if key.rsa == nil {
+			return out, ports.ErrUnauthorized
+		}
+		sum := sha256.Sum256(signingInput)
+		if rsa.VerifyPKCS1v15(key.rsa, crypto.SHA256, sum[:], signature) != nil {
+			return out, ports.ErrUnauthorized
+		}
+	case "ES384":
+		if key.ec == nil || len(signature) != 96 {
+			return out, ports.ErrUnauthorized
+		}
+		sum := sha512.Sum384(signingInput)
+		r := new(big.Int).SetBytes(signature[:48])
+		ss := new(big.Int).SetBytes(signature[48:])
+		if !ecdsa.Verify(key.ec, sum[:], r, ss) {
+			return out, ports.ErrUnauthorized
+		}
 	}
 
 	now := l.cfg.Now()
@@ -383,11 +441,22 @@ func (l *Logto) AuthorizationURL(ctx context.Context, state, nonce, codeChalleng
 	if e != nil {
 		return "", e
 	}
+	scopes := append([]string{}, l.cfg.Scopes...)
+	hasOrganizations := false
+	for _, scope := range scopes {
+		if scope == organizationsScope {
+			hasOrganizations = true
+			break
+		}
+	}
+	if !hasOrganizations {
+		scopes = append(scopes, organizationsScope)
+	}
 	query := url.Values{
 		"response_type":         {"code"},
 		"client_id":             {l.cfg.ClientID},
 		"redirect_uri":          {redirectURI},
-		"scope":                 {strings.Join(l.cfg.Scopes, " ")},
+		"scope":                 {strings.Join(scopes, " ")},
 		"state":                 {state},
 		"nonce":                 {nonce},
 		"code_challenge":        {codeChallenge},
@@ -436,7 +505,29 @@ func (l *Logto) postToken(ctx context.Context, endpoint string, form url.Values)
 		IDToken:      token.IDToken,
 		TokenType:    token.TokenType,
 		ExpiresAt:    l.cfg.Now().Add(time.Duration(token.ExpiresIn) * time.Second).UTC(),
+		Scopes:       accessTokenScopes(token.AccessToken),
 	}, nil
+}
+
+// accessTokenScopes reads the scope claim from a token returned directly by
+// the Logto token endpoint. It is a diagnostic hint, not an authorization
+// decision; the API verifies the signature and scopes again.
+func accessTokenScopes(raw string) []string {
+	parts := strings.Split(raw, ".")
+	if len(parts) != 3 {
+		return nil
+	}
+	payload, e := base64.RawURLEncoding.DecodeString(parts[1])
+	if e != nil {
+		return nil
+	}
+	var claims struct {
+		Scope string `json:"scope"`
+	}
+	if json.Unmarshal(payload, &claims) != nil {
+		return nil
+	}
+	return strings.Fields(claims.Scope)
 }
 
 func (l *Logto) Exchange(ctx context.Context, code, verifier, redirectURI string) (ports.TokenSet, error) {
@@ -455,10 +546,12 @@ func (l *Logto) Exchange(ctx context.Context, code, verifier, redirectURI string
 	})
 }
 
-// Refresh is designed for a later BFF proxy slice; callers must keep refresh
-// tokens server-side and rotate the stored ciphertext.
-func (l *Logto) Refresh(ctx context.Context, refreshToken string) (ports.TokenSet, error) {
-	if refreshToken == "" {
+// Refresh exchanges a rotating refresh token. When organizationID is set,
+// Logto issues an organization-scoped API access token (RFC 8707 resource and
+// organization_id are sent together). The refreshed token is always returned
+// for server-side rotation.
+func (l *Logto) Refresh(ctx context.Context, refreshToken, organizationID string) (ports.TokenSet, error) {
+	if refreshToken == "" || len(organizationID) > 256 || strings.ContainsAny(organizationID, "\x00\r\n") {
 		return ports.TokenSet{}, ports.ErrInvalid
 	}
 	ep, e := l.discover(ctx)
@@ -471,6 +564,9 @@ func (l *Logto) Refresh(ctx context.Context, refreshToken string) (ports.TokenSe
 	}
 	if l.cfg.Audience != "" {
 		form.Set("resource", l.cfg.Audience)
+	}
+	if organizationID != "" {
+		form.Set("organization_id", organizationID)
 	}
 	return l.postToken(ctx, ep.Token, form)
 }

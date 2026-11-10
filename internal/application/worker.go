@@ -95,7 +95,7 @@ func (s *Service) openJetStream(ctx context.Context) (*nats.Conn, nats.JetStream
 // RunWorker consumes persistent JetStream notifications. PostgreSQL remains the
 // scheduler of record, so retries and a lost/redelivered message cannot lose work.
 func (s *Service) RunWorker(ctx context.Context) error {
-	if s.DB == nil || s.Original == nil || s.Identity == nil || s.Artifacts == nil || s.Search == nil {
+	if s.DB == nil || s.Original == nil || (s.Identity == nil && s.V2Identity == nil) || s.Artifacts == nil || s.Search == nil {
 		return ports.ErrUnavailable
 	}
 	nc, stream, e := s.openJetStream(ctx)
@@ -285,7 +285,11 @@ func (s *Service) conversionSourceWithDB(ctx context.Context, database dbgen.DBT
 	if e = json.Unmarshal(src.Version.NativeRevisionRef, &src.Ref); e != nil || src.Ref.RevisionID == "" || src.Ref.ResourceID == "" {
 		return src, ports.ErrIntegrity
 	}
-	status, e := s.Identity.SubjectStatus(ctx, src.Issuer, src.Subject)
+	identity := s.identityForIssuer(src.Issuer)
+	if identity == nil {
+		return src, ports.ErrUnavailable
+	}
+	status, e := identity.SubjectStatus(ctx, src.Issuer, src.Subject)
 	if e != nil {
 		return src, e
 	}
@@ -347,7 +351,7 @@ func (s *Service) convertAndPublish(ctx context.Context, job dbgen.ConversionJob
 	if src.Version.Size > limit {
 		return &conversionFailure{"not_converted", "limit_exceeded", false}
 	}
-	cred, e := s.Identity.DelegatedCredential(ctx, ports.DelegationRequest{Subject: ports.Subject{Issuer: src.Issuer, Subject: src.Subject}, Audience: s.Config.OCISAudience, Source: src.Ref, JobID: uuidText(job.ID)})
+	cred, e := s.delegatedCredential(ctx, ports.DelegationRequest{Subject: ports.Subject{Issuer: src.Issuer, Subject: src.Subject}, Audience: s.Config.OCISAudience, Source: src.Ref, JobID: uuidText(job.ID)})
 	if e != nil {
 		return e
 	}
@@ -651,7 +655,11 @@ func (s *Service) indexAndPublish(ctx context.Context, job dbgen.ConversionJob, 
 			return e
 		}
 	}
-	status, e := s.Identity.SubjectStatus(ctx, src.Issuer, src.Subject)
+	identity := s.identityForIssuer(src.Issuer)
+	if identity == nil {
+		return ports.ErrUnavailable
+	}
+	status, e := identity.SubjectStatus(ctx, src.Issuer, src.Subject)
 	if e != nil {
 		return e
 	}
@@ -1112,7 +1120,12 @@ func (s *Service) reconcileUploads(ctx context.Context) error {
 			defer func() { s.releaseUploadLease(ctx, t.upload, t.token, reason) }()
 			probeCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 			defer cancel()
-			status, err := s.Identity.SubjectStatus(probeCtx, t.issuer, t.subject)
+			identity := s.identityForIssuer(t.issuer)
+			if identity == nil {
+				reason = "upload_identity_unavailable"
+				return
+			}
+			status, err := identity.SubjectStatus(probeCtx, t.issuer, t.subject)
 			if err != nil || !status.Enabled {
 				reason = "upload_identity_unavailable"
 				return
@@ -1158,7 +1171,7 @@ func (s *Service) syncPrincipalStatuses(ctx context.Context) error {
 	if e := s.syncIdentityEvents(ctx); e != nil {
 		return e
 	}
-	if s.Identity == nil {
+	if s.Identity == nil && s.V2Identity == nil {
 		return ports.ErrUnavailable
 	}
 	rows, e := s.DB.Query(ctx, `WITH due AS (SELECT id,updated_at FROM principals WHERE updated_at<now()-interval '1 minute' ORDER BY updated_at,id FOR UPDATE SKIP LOCKED LIMIT 50), claimed AS (UPDATE principals p SET updated_at=now() FROM due WHERE p.id=due.id RETURNING p.id,p.issuer,p.subject) SELECT c.id::text,c.issuer,c.subject FROM claimed c JOIN due d ON d.id=c.id ORDER BY d.updated_at,d.id`)
@@ -1188,7 +1201,12 @@ func (s *Service) syncPrincipalStatuses(ctx context.Context) error {
 		// account must not consume the deadline of every later account and
 		// permanently starve their disable/share-revocation checks.
 		statusCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-		status, err := s.Identity.SubjectStatus(statusCtx, p.issuer, p.subject)
+		identity := s.identityForIssuer(p.issuer)
+		if identity == nil {
+			cancel()
+			continue
+		}
+		status, err := identity.SubjectStatus(statusCtx, p.issuer, p.subject)
 		cancel()
 		if err != nil {
 			if firstError == nil {

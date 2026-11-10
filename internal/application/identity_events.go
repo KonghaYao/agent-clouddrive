@@ -11,7 +11,7 @@ import (
 // syncIdentityEvents 同时用于维护和分享入口；不能在维护尚未追平时接受旧分享。
 func (s *Service) syncIdentityEvents(ctx context.Context) error {
 	source, ok := s.Identity.(ports.IdentityEventSource)
-	if !ok {
+	if !ok && s.Config.BFFIssuer == "" {
 		return ports.ErrUnverified
 	}
 	rows, e := s.DB.Query(ctx, `SELECT DISTINCT issuer FROM principals ORDER BY issuer`)
@@ -32,6 +32,16 @@ func (s *Service) syncIdentityEvents(ctx context.Context) error {
 		return e
 	}
 	for _, issuer := range issuers {
+		// Logto organization tokens are short-lived (5 minutes) and the token
+		// signature/organization are checked on every request. There is no
+		// Keycloak admin-event feed for this issuer, so do not block v2 shares
+		// on a v1-only continuity mechanism.
+		if s.Config.BFFIssuer != "" && issuer == s.Config.BFFIssuer {
+			continue
+		}
+		if !ok {
+			return ports.ErrUnverified
+		}
 		if e = s.syncIdentityIssuer(ctx, source, issuer); e != nil {
 			if errors.Is(e, ports.ErrUnsupportedIssuer) {
 				continue

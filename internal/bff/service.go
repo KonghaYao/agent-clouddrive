@@ -7,6 +7,7 @@ import (
 	"context"
 	"crypto/aes"
 	"crypto/cipher"
+	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -15,6 +16,8 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log"
+	"strconv"
 	"strings"
 	"time"
 
@@ -26,14 +29,23 @@ var (
 	ErrInvalidTransaction = errors.New("bff: invalid login transaction")
 	ErrCSRF               = errors.New("bff: csrf validation failed")
 	ErrUnavailable        = errors.New("bff: unavailable")
+	ErrOrganizationScope  = errors.New("bff: organization token is missing drive scopes")
 )
 
 const (
 	SessionCookieName     = "drive_bff_session"
 	TransactionCookieName = "drive_bff_tx"
 	CSRFCookieName        = "drive_bff_csrf"
+	ReauthCookieName      = "drive_bff_reauth"
 	SessionCookiePath     = "/drive/"
 	TransactionCookiePath = "/drive/auth"
+	organizationsScope    = "urn:logto:scope:organizations"
+	ownerRoleName         = "drive-owner"
+	proofTTL              = 2 * time.Minute
+	// InteractiveProofHeader carries a BFF-generated HMAC for operations that
+	// require fresh browser confirmation. It is never accepted from a public
+	// client because only the BFF holds the session key.
+	InteractiveProofHeader = "X-Drive-Interactive-Proof"
 )
 
 var (
@@ -45,8 +57,14 @@ type Provider interface {
 	AuthorizationURL(ctx context.Context, state, nonce, codeChallenge, redirectURI string) (string, error)
 	Exchange(ctx context.Context, code, verifier, redirectURI string) (ports.TokenSet, error)
 	ValidateIDToken(ctx context.Context, raw, nonce string) (ports.Subject, error)
-	Refresh(ctx context.Context, refreshToken string) (ports.TokenSet, error)
+	Refresh(ctx context.Context, refreshToken, organizationID string) (ports.TokenSet, error)
 	Revoke(ctx context.Context, token string) error
+}
+
+// OrganizationProvisioner idempotently creates a personal organization and
+// assigns the user to it with the owner role.
+type OrganizationProvisioner interface {
+	EnsureOrganization(ctx context.Context, name, description, userID, roleName string) (string, error)
 }
 
 type SessionStore interface {
@@ -58,10 +76,17 @@ type SessionStore interface {
 	UpdateLocked(ctx context.Context, sessionHash []byte, fn func(Session) (Session, error)) (Session, error)
 }
 
+// OrganizationStore serializes first-login provisioning for one Logto subject
+// and persists the authoritative subject-to-organization mapping.
+type OrganizationStore interface {
+	EnsurePersonalOrganization(ctx context.Context, issuer, subject string, ensure func(context.Context) (string, error)) (string, error)
+}
+
 type Session struct {
 	Hash            []byte
 	Issuer          string
 	Subject         string
+	OrganizationID  string
 	AccessTokenEnc  []byte
 	RefreshTokenEnc []byte
 	CSRFHash        []byte
@@ -76,13 +101,17 @@ type Config struct {
 	TransactionTTL                                                                          time.Duration
 	SessionKey                                                                              []byte
 	InsecureCookie                                                                          bool
+	OrganizationScoped                                                                      bool
+	Provisioner                                                                             OrganizationProvisioner
 }
 
 type Service struct {
 	cfg         Config
 	provider    Provider
 	store       SessionStore
+	orgStore    OrganizationStore
 	aead        cipher.AEAD
+	proofKey    []byte
 	now         func() time.Time
 	random      io.Reader
 	refreshSkew time.Duration
@@ -121,6 +150,12 @@ func New(cfg Config, provider Provider, store SessionStore) (*Service, error) {
 		cfg.Issuer == "" || cfg.ClientID == "" || cfg.ClientSecret == "" || cfg.RedirectURI == "" || cfg.Audience == "" {
 		return nil, ports.ErrInvalid
 	}
+	orgStore, _ := store.(OrganizationStore)
+	if cfg.OrganizationScoped {
+		if cfg.Provisioner == nil || orgStore == nil || !hasScope(cfg.Scopes, organizationsScope) {
+			return nil, ports.ErrInvalid
+		}
+	}
 	block, e := aes.NewCipher(cfg.SessionKey)
 	if e != nil {
 		return nil, e
@@ -129,8 +164,18 @@ func New(cfg Config, provider Provider, store SessionStore) (*Service, error) {
 	if e != nil {
 		return nil, e
 	}
+	proofKey := append([]byte{}, cfg.SessionKey...)
 	cfg.SessionKey = nil
-	return &Service{cfg: cfg, provider: provider, store: store, aead: aead, now: time.Now, random: rand.Reader, refreshSkew: 30 * time.Second}, nil
+	return &Service{cfg: cfg, provider: provider, store: store, orgStore: orgStore, aead: aead, proofKey: proofKey, now: time.Now, random: rand.Reader, refreshSkew: 30 * time.Second}, nil
+}
+
+func hasScope(scopes []string, wanted string) bool {
+	for _, scope := range scopes {
+		if scope == wanted {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *Service) CookieSecure() bool            { return !s.cfg.InsecureCookie }
@@ -184,6 +229,13 @@ func safeSubject(value string) bool {
 }
 func safeIssuer(value string) bool {
 	return value != "" && len(value) <= 512 && !strings.ContainsAny(value, "\x00\r\n")
+}
+
+// personalOrganizationName is deterministic, non-secret and stable across
+// retries. It contains no subject, email or display name.
+func personalOrganizationName(issuer, subject string) string {
+	sum := sha256.Sum256([]byte("agent-clouddrive/personal/v1\x00" + issuer + "\x00" + subject))
+	return "CloudDrive " + hex.EncodeToString(sum[:])
 }
 
 func (s *Service) BeginLogin(ctx context.Context) (LoginTransaction, error) {
@@ -250,21 +302,69 @@ func (s *Service) CompleteLogin(ctx context.Context, txCookie, state, code strin
 	}
 	tokens, e := s.provider.Exchange(ctx, code, tx.Verifier, s.cfg.RedirectURI)
 	if e != nil {
+		log.Printf("bff: exchange failed category=%s", providerErrorCategory(e))
 		return out, mapProviderError(e)
 	}
 	if tokens.AccessToken == "" || tokens.IDToken == "" || !strings.EqualFold(tokens.TokenType, "Bearer") ||
 		tokens.ExpiresAt.IsZero() || !tokens.ExpiresAt.After(s.now()) {
+		log.Printf("bff: invalid token response has_access=%t has_id=%t type=%q expires_set=%t", tokens.AccessToken != "", tokens.IDToken != "", tokens.TokenType, !tokens.ExpiresAt.IsZero())
 		s.revokeTokens(ctx, tokens)
 		return out, ErrUnauthenticated
 	}
 	subject, e := s.provider.ValidateIDToken(ctx, tokens.IDToken, tx.Nonce)
 	if e != nil {
+		log.Printf("bff: id token failed category=%s", providerErrorCategory(e))
 		s.revokeTokens(ctx, tokens)
 		return out, mapProviderError(e)
 	}
 	if !safeIssuer(subject.Issuer) || !safeSubject(subject.Subject) || subject.Issuer != s.cfg.Issuer {
+		log.Printf("bff: subject issuer mismatch configured=%q got=%q", s.cfg.Issuer, subject.Issuer)
 		s.revokeTokens(ctx, tokens)
 		return out, ErrUnauthenticated
+	}
+
+	accessToken, refreshToken, organizationID := tokens.AccessToken, tokens.RefreshToken, ""
+	if s.cfg.OrganizationScoped {
+		if s.cfg.Provisioner == nil || s.orgStore == nil {
+			s.revokeTokens(ctx, tokens)
+			return out, ErrUnavailable
+		}
+		orgID, e := s.orgStore.EnsurePersonalOrganization(ctx, subject.Issuer, subject.Subject, func(ctx context.Context) (string, error) {
+			return s.cfg.Provisioner.EnsureOrganization(ctx, personalOrganizationName(subject.Issuer, subject.Subject), "Agent CloudDrive personal drive", subject.Subject, ownerRoleName)
+		})
+		if e != nil || orgID == "" {
+			s.revokeTokens(ctx, tokens)
+			return out, ErrUnavailable
+		}
+		if refreshToken == "" {
+			log.Printf("bff: organization login missing refresh token")
+			s.revokeTokens(ctx, tokens)
+			return out, ErrUnauthenticated
+		}
+		organizationToken, e := s.provider.Refresh(ctx, refreshToken, orgID)
+		if e != nil || organizationToken.AccessToken == "" || !strings.EqualFold(organizationToken.TokenType, "Bearer") ||
+			organizationToken.ExpiresAt.IsZero() || !organizationToken.ExpiresAt.After(s.now()) {
+			log.Printf("bff: organization token failed category=%s", providerErrorCategory(e))
+			s.revokeTokens(ctx, tokens)
+			return out, ErrUnavailable
+		}
+		scopes := organizationToken.Scopes
+		if scopes == nil {
+			scopes = strings.Fields(tokenClaim(organizationToken.AccessToken, "scope"))
+		}
+		if missing := missingDriveScopes(scopes, s.cfg.Scopes); len(missing) > 0 {
+			log.Printf("bff: organization token missing drive scopes count=%d", len(missing))
+			// The authorization-code refresh token was already consumed by the
+			// organization exchange; revoke the rotated one instead.
+			s.revokeTokens(ctx, ports.TokenSet{RefreshToken: organizationToken.RefreshToken, AccessToken: organizationToken.AccessToken})
+			return out, ErrOrganizationScope
+		}
+		accessToken = organizationToken.AccessToken
+		if organizationToken.RefreshToken != "" {
+			refreshToken = organizationToken.RefreshToken
+		}
+		tokens.ExpiresAt = organizationToken.ExpiresAt
+		organizationID = orgID
 	}
 
 	sessionID, e := s.token()
@@ -279,14 +379,14 @@ func (s *Service) CompleteLogin(ctx context.Context, txCookie, state, code strin
 		return out, ErrUnavailable
 	}
 	csrfHash := sha256.Sum256([]byte(csrf))
-	accessEnc, e := s.seal([]byte(tokens.AccessToken), s.sessionAAD(sessionHash[:]))
+	accessEnc, e := s.seal([]byte(accessToken), s.sessionAAD(sessionHash[:]))
 	if e != nil {
 		s.revokeTokens(ctx, tokens)
 		return out, ErrUnavailable
 	}
 	var refreshEnc []byte
-	if tokens.RefreshToken != "" {
-		refreshEnc, e = s.seal([]byte(tokens.RefreshToken), s.sessionAAD(sessionHash[:]))
+	if refreshToken != "" {
+		refreshEnc, e = s.seal([]byte(refreshToken), s.sessionAAD(sessionHash[:]))
 		if e != nil {
 			s.revokeTokens(ctx, tokens)
 			return out, ErrUnavailable
@@ -297,6 +397,7 @@ func (s *Service) CompleteLogin(ctx context.Context, txCookie, state, code strin
 		Hash:            sessionHash[:],
 		Issuer:          subject.Issuer,
 		Subject:         subject.Subject,
+		OrganizationID:  organizationID,
 		AccessTokenEnc:  accessEnc,
 		RefreshTokenEnc: refreshEnc,
 		CSRFHash:        csrfHash[:],
@@ -326,6 +427,56 @@ func (s *Service) revokeTokens(ctx context.Context, tokens ports.TokenSet) {
 	}
 }
 
+// tokenClaim reads non-secret diagnostic claims without validating or logging
+// the token itself.
+func tokenClaim(raw, name string) string {
+	parts := strings.Split(raw, ".")
+	if len(parts) != 3 {
+		return ""
+	}
+	payload, e := base64.RawURLEncoding.DecodeString(parts[1])
+	if e != nil {
+		return ""
+	}
+	var claims map[string]any
+	if json.Unmarshal(payload, &claims) != nil {
+		return ""
+	}
+	value, _ := claims[name].(string)
+	return value
+}
+
+func missingDriveScopes(scopes []string, configured []string) []string {
+	available := map[string]bool{}
+	for _, scope := range scopes {
+		available[scope] = true
+	}
+	missing := []string{}
+	for _, scope := range configured {
+		if strings.HasPrefix(scope, "drive.") && !available[scope] {
+			missing = append(missing, scope)
+		}
+	}
+	return missing
+}
+
+func providerErrorCategory(e error) string {
+	switch {
+	case e == nil:
+		return "invalid-token-response"
+	case errors.Is(e, ports.ErrUnauthorized):
+		return "unauthorized"
+	case errors.Is(e, ports.ErrUnavailable):
+		return "unavailable"
+	case errors.Is(e, ports.ErrIntegrity):
+		return "integrity"
+	case errors.Is(e, ports.ErrInvalid):
+		return "invalid"
+	default:
+		return "other"
+	}
+}
+
 func mapProviderError(e error) error {
 	if errors.Is(e, ports.ErrUnauthorized) {
 		return ErrUnauthenticated
@@ -348,6 +499,12 @@ func (s *Service) Authorize(ctx context.Context, sessionID, csrf string, require
 		return "", ErrUnavailable
 	}
 	if !session.ExpiresAt.After(s.now()) {
+		_ = s.store.Delete(ctx, hash[:])
+		return "", ErrUnauthenticated
+	}
+	if s.cfg.OrganizationScoped && session.OrganizationID == "" {
+		// Never fall back to a global token once the session is expected to be
+		// organization-scoped.
 		_ = s.store.Delete(ctx, hash[:])
 		return "", ErrUnauthenticated
 	}
@@ -378,11 +535,14 @@ func (s *Service) accessToken(ctx context.Context, hash []byte, session Session)
 		if len(current.RefreshTokenEnc) == 0 {
 			return current, ErrUnauthenticated
 		}
+		if s.cfg.OrganizationScoped && current.OrganizationID == "" {
+			return current, ErrUnauthenticated
+		}
 		plain, e := s.open(current.RefreshTokenEnc, s.sessionAAD(hash))
 		if e != nil || len(plain) == 0 {
 			return current, ErrUnauthenticated
 		}
-		tokens, e := s.provider.Refresh(ctx, string(plain))
+		tokens, e := s.provider.Refresh(ctx, string(plain), current.OrganizationID)
 		if e != nil || tokens.AccessToken == "" || tokens.ExpiresAt.IsZero() || !tokens.ExpiresAt.After(s.now()) {
 			return current, ErrUnauthenticated
 		}
@@ -453,6 +613,42 @@ func (s *Service) Session(ctx context.Context, sessionID string) (SessionInfo, e
 		return out, ErrUnauthenticated
 	}
 	return SessionInfo{Issuer: session.Issuer, Subject: session.Subject, ExpiresAt: session.ExpiresAt.UTC()}, nil
+}
+
+// InteractiveProof authenticates a browser-originated confirmation to the
+// upstream API without trusting a client-controllable header. The BFF creates
+// the proof only after it has verified the session cookie and CSRF token.
+func (s *Service) InteractiveProof(method, path string) string {
+	ts := strconv.FormatInt(s.now().Unix(), 10)
+	return ts + "." + base64.RawURLEncoding.EncodeToString(s.proofMAC(ts, method, path))
+}
+
+func (s *Service) proofMAC(ts, method, path string) []byte {
+	mac := hmac.New(sha256.New, s.proofKey)
+	_, _ = mac.Write([]byte(ts + "\n" + method + "\n" + path))
+	return mac.Sum(nil)
+}
+
+// VerifyInteractiveProof accepts a proof bound to the exact method and target
+// path for a short window. A public client cannot compute it without the BFF
+// session key.
+func (s *Service) VerifyInteractiveProof(method, path, proof string) bool {
+	if proof == "" || len(proof) > 256 {
+		return false
+	}
+	parts := strings.SplitN(proof, ".", 2)
+	if len(parts) != 2 {
+		return false
+	}
+	ts, e := strconv.ParseInt(parts[0], 10, 64)
+	if e != nil || ts > s.now().Add(30*time.Second).Unix() || ts < s.now().Add(-proofTTL).Unix() {
+		return false
+	}
+	signature, e := base64.RawURLEncoding.DecodeString(parts[1])
+	if e != nil || len(signature) != sha256.Size {
+		return false
+	}
+	return hmac.Equal(signature, s.proofMAC(parts[0], method, path))
 }
 
 func (s *Service) Logout(ctx context.Context, sessionID, csrf string) error {

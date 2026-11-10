@@ -17,6 +17,7 @@ type Deps struct {
 	Original         ports.OriginalStore
 	Artifacts        ports.ArtifactStore
 	Identity         ports.IdentityAdapter
+	V2Identity       ports.IdentityAdapter
 	Search           ports.SearchIndex
 	Converter        ports.Converter
 	Preview          ports.Converter

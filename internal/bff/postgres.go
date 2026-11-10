@@ -32,6 +32,7 @@ func (p *PostgresStore) Create(ctx context.Context, session Session) error {
 		SessionHash:     session.Hash,
 		Issuer:          session.Issuer,
 		Subject:         session.Subject,
+		OrganizationID:  nullableText(session.OrganizationID),
 		AccessTokenEnc:  session.AccessTokenEnc,
 		RefreshTokenEnc: session.RefreshTokenEnc,
 		CsrfHash:        session.CSRFHash,
@@ -40,14 +41,26 @@ func (p *PostgresStore) Create(ctx context.Context, session Session) error {
 	})
 }
 
+func nullableText(value string) *string {
+	if value == "" {
+		return nil
+	}
+	return &value
+}
+
 func sessionFromRow(row dbgen.BffSession) (Session, error) {
 	if !row.ExpiresAt.Valid || !row.AccessExpiresAt.Valid {
 		return Session{}, ports.ErrIntegrity
+	}
+	organizationID := ""
+	if row.OrganizationID != nil {
+		organizationID = *row.OrganizationID
 	}
 	return Session{
 		Hash:            row.SessionHash,
 		Issuer:          row.Issuer,
 		Subject:         row.Subject,
+		OrganizationID:  organizationID,
 		AccessTokenEnc:  row.AccessTokenEnc,
 		RefreshTokenEnc: row.RefreshTokenEnc,
 		CSRFHash:        row.CsrfHash,
@@ -126,6 +139,49 @@ func (p *PostgresStore) Delete(ctx context.Context, sessionHash []byte) error {
 		return ports.ErrInvalid
 	}
 	return dbgen.New(p.db).DeleteBFFSession(ctx, sessionHash)
+}
+
+// EnsurePersonalOrganization serializes provisioning for one subject across
+// API instances. The transaction lock is released on crash; a retry then finds
+// the deterministic organization by name and completes the mapping.
+func (p *PostgresStore) EnsurePersonalOrganization(ctx context.Context, issuer, subject string, ensure func(context.Context) (string, error)) (string, error) {
+	if issuer == "" || subject == "" || ensure == nil {
+		return "", ports.ErrInvalid
+	}
+	tx, e := p.db.Begin(ctx)
+	if e != nil {
+		return "", e
+	}
+	defer tx.Rollback(ctx)
+	queries := dbgen.New(tx)
+	if e = queries.LockBFFPersonalOrganization(ctx, dbgen.LockBFFPersonalOrganizationParams{Column1: nullableText(issuer), Column2: nullableText(subject)}); e != nil {
+		return "", e
+	}
+	if organizationID, e := queries.GetBFFPersonalOrganization(ctx, dbgen.GetBFFPersonalOrganizationParams{Issuer: issuer, Subject: subject}); e == nil {
+		if e = tx.Commit(ctx); e != nil {
+			return "", e
+		}
+		return organizationID, nil
+	} else if !errors.Is(e, pgx.ErrNoRows) {
+		return "", e
+	}
+	organizationID, e := ensure(ctx)
+	if e != nil || organizationID == "" {
+		return "", e
+	}
+	if e = queries.BindBFFPersonalOrganization(ctx, dbgen.BindBFFPersonalOrganizationParams{Issuer: issuer, Subject: subject, OrganizationID: organizationID}); e != nil {
+		return "", e
+	}
+	// Another transaction may have won a race before the advisory lock was
+	// acquired; the unique key makes the stored value authoritative.
+	stored, e := queries.GetBFFPersonalOrganization(ctx, dbgen.GetBFFPersonalOrganizationParams{Issuer: issuer, Subject: subject})
+	if e != nil {
+		return "", e
+	}
+	if e = tx.Commit(ctx); e != nil {
+		return "", e
+	}
+	return stored, nil
 }
 
 // PruneExpired is intended for maintenance jobs; Get also removes its own

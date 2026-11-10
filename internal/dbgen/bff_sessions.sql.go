@@ -11,15 +11,33 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
+const bindBFFPersonalOrganization = `-- name: BindBFFPersonalOrganization :exec
+INSERT INTO bff_personal_organizations(issuer,subject,organization_id)
+VALUES($1,$2,$3)
+ON CONFLICT (issuer,subject) DO NOTHING
+`
+
+type BindBFFPersonalOrganizationParams struct {
+	Issuer         string `json:"issuer"`
+	Subject        string `json:"subject"`
+	OrganizationID string `json:"organization_id"`
+}
+
+func (q *Queries) BindBFFPersonalOrganization(ctx context.Context, arg BindBFFPersonalOrganizationParams) error {
+	_, err := q.db.Exec(ctx, bindBFFPersonalOrganization, arg.Issuer, arg.Subject, arg.OrganizationID)
+	return err
+}
+
 const createBFFSession = `-- name: CreateBFFSession :exec
-INSERT INTO bff_sessions(session_hash,issuer,subject,access_token_enc,refresh_token_enc,csrf_hash,expires_at,access_expires_at)
-VALUES($1,$2,$3,$4,$5,$6,$7,$8)
+INSERT INTO bff_sessions(session_hash,issuer,subject,organization_id,access_token_enc,refresh_token_enc,csrf_hash,expires_at,access_expires_at)
+VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)
 `
 
 type CreateBFFSessionParams struct {
 	SessionHash     []byte             `json:"session_hash"`
 	Issuer          string             `json:"issuer"`
 	Subject         string             `json:"subject"`
+	OrganizationID  *string            `json:"organization_id"`
 	AccessTokenEnc  []byte             `json:"access_token_enc"`
 	RefreshTokenEnc []byte             `json:"refresh_token_enc"`
 	CsrfHash        []byte             `json:"csrf_hash"`
@@ -32,6 +50,7 @@ func (q *Queries) CreateBFFSession(ctx context.Context, arg CreateBFFSessionPara
 		arg.SessionHash,
 		arg.Issuer,
 		arg.Subject,
+		arg.OrganizationID,
 		arg.AccessTokenEnc,
 		arg.RefreshTokenEnc,
 		arg.CsrfHash,
@@ -59,8 +78,24 @@ func (q *Queries) DeleteExpiredBFFSession(ctx context.Context, sessionHash []byt
 	return err
 }
 
+const getBFFPersonalOrganization = `-- name: GetBFFPersonalOrganization :one
+SELECT organization_id FROM bff_personal_organizations WHERE issuer = $1 AND subject = $2
+`
+
+type GetBFFPersonalOrganizationParams struct {
+	Issuer  string `json:"issuer"`
+	Subject string `json:"subject"`
+}
+
+func (q *Queries) GetBFFPersonalOrganization(ctx context.Context, arg GetBFFPersonalOrganizationParams) (string, error) {
+	row := q.db.QueryRow(ctx, getBFFPersonalOrganization, arg.Issuer, arg.Subject)
+	var organization_id string
+	err := row.Scan(&organization_id)
+	return organization_id, err
+}
+
 const getBFFSession = `-- name: GetBFFSession :one
-SELECT session_hash, issuer, subject, access_token_enc, refresh_token_enc, csrf_hash, expires_at, access_expires_at, created_at, updated_at FROM bff_sessions WHERE session_hash = $1 AND expires_at > now()
+SELECT session_hash, issuer, subject, access_token_enc, refresh_token_enc, csrf_hash, expires_at, access_expires_at, created_at, updated_at, organization_id FROM bff_sessions WHERE session_hash = $1 AND expires_at > now()
 `
 
 func (q *Queries) GetBFFSession(ctx context.Context, sessionHash []byte) (BffSession, error) {
@@ -77,12 +112,13 @@ func (q *Queries) GetBFFSession(ctx context.Context, sessionHash []byte) (BffSes
 		&i.AccessExpiresAt,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.OrganizationID,
 	)
 	return i, err
 }
 
 const getBFFSessionForUpdate = `-- name: GetBFFSessionForUpdate :one
-SELECT session_hash, issuer, subject, access_token_enc, refresh_token_enc, csrf_hash, expires_at, access_expires_at, created_at, updated_at FROM bff_sessions WHERE session_hash = $1 AND expires_at > now() FOR UPDATE
+SELECT session_hash, issuer, subject, access_token_enc, refresh_token_enc, csrf_hash, expires_at, access_expires_at, created_at, updated_at, organization_id FROM bff_sessions WHERE session_hash = $1 AND expires_at > now() FOR UPDATE
 `
 
 func (q *Queries) GetBFFSessionForUpdate(ctx context.Context, sessionHash []byte) (BffSession, error) {
@@ -99,8 +135,23 @@ func (q *Queries) GetBFFSessionForUpdate(ctx context.Context, sessionHash []byte
 		&i.AccessExpiresAt,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.OrganizationID,
 	)
 	return i, err
+}
+
+const lockBFFPersonalOrganization = `-- name: LockBFFPersonalOrganization :exec
+SELECT pg_advisory_xact_lock(hashtextextended('bff-personal:' || $1 || E'\n' || $2, 0))
+`
+
+type LockBFFPersonalOrganizationParams struct {
+	Column1 *string `json:"column_1"`
+	Column2 *string `json:"column_2"`
+}
+
+func (q *Queries) LockBFFPersonalOrganization(ctx context.Context, arg LockBFFPersonalOrganizationParams) error {
+	_, err := q.db.Exec(ctx, lockBFFPersonalOrganization, arg.Column1, arg.Column2)
+	return err
 }
 
 const pruneExpiredBFFSessions = `-- name: PruneExpiredBFFSessions :exec

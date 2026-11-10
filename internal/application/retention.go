@@ -83,7 +83,7 @@ func (s *Service) deferRetention(ctx context.Context, record Object, code string
 
 // ReconcileRetentionRoots 是重启后的持久恢复入口。每轮有界，失败保留诊断与重试时间。
 func (s *Service) ReconcileRetentionRoots(ctx context.Context) error {
-	if s.Identity == nil || s.Original == nil {
+	if (s.Identity == nil && s.V2Identity == nil) || s.Original == nil {
 		return dependency()
 	}
 	rows, err := many(ctx, s.DB, `SELECT to_jsonb(r) FROM retention_roots r WHERE state<>'ready' AND retry_at<=now() AND (lease_until IS NULL OR lease_until<=now()) ORDER BY retry_at,space_id LIMIT 20`)
@@ -116,7 +116,7 @@ func (s *Service) reconcileRetentionRecord(ctx context.Context, record Object) e
 		return s.deferRetention(ctx, record, "OWNER_STATUS_UNVERIFIED")
 	}
 	parent := ports.ResourceRef{Instance: str(sp, "native_instance"), SpaceID: str(sp, "native_space_id"), ResourceID: str(sp, "native_root_resource_id")}
-	cred, err := s.Identity.DelegatedCredential(ctx, ports.DelegationRequest{Subject: subject, Audience: s.Config.OCISAudience, Source: ports.RevisionRef{ResourceRef: parent}, JobID: str(record, "operation_id")})
+	cred, err := s.delegatedCredential(ctx, ports.DelegationRequest{Subject: subject, Audience: s.Config.OCISAudience, Source: ports.RevisionRef{ResourceRef: parent}, JobID: str(record, "operation_id")})
 	if err != nil {
 		return s.deferRetention(ctx, record, "DELEGATION_UNAVAILABLE")
 	}

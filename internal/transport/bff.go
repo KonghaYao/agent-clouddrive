@@ -33,6 +33,8 @@ func (a *API) bffError(c *app.RequestContext, e error) {
 		c.JSON(http.StatusUnauthorized, map[string]any{"error": domain.NewError(domain.Unauthenticated, "authentication required")})
 	case errors.Is(e, bff.ErrCSRF):
 		c.JSON(http.StatusForbidden, map[string]any{"error": domain.NewError(domain.AccessDenied, "csrf validation failed")})
+	case errors.Is(e, bff.ErrOrganizationScope):
+		c.JSON(http.StatusServiceUnavailable, map[string]any{"error": domain.NewError(domain.DependencyUnavailable, "organization authorization is not ready")})
 	default:
 		c.JSON(http.StatusServiceUnavailable, map[string]any{"error": domain.NewError(domain.DependencyUnavailable, "authentication service unavailable")})
 	}
@@ -51,6 +53,7 @@ func (a *API) bffLogin(ctx context.Context, c *app.RequestContext) {
 func (a *API) bffCallback(ctx context.Context, c *app.RequestContext) {
 	if c.Query("error") != "" {
 		a.clearBFFCookie(c, bff.TransactionCookieName, bff.TransactionCookiePath, true)
+		a.clearBFFCookie(c, bff.ReauthCookieName, bff.TransactionCookiePath, true)
 		a.bffError(c, bff.ErrInvalidTransaction)
 		return
 	}
@@ -60,10 +63,24 @@ func (a *API) bffCallback(ctx context.Context, c *app.RequestContext) {
 	result, e := a.BFF.CompleteLogin(ctx, cookie, state, code)
 	if e != nil {
 		a.clearBFFCookie(c, bff.TransactionCookieName, bff.TransactionCookiePath, true)
+		if errors.Is(e, bff.ErrOrganizationScope) {
+			// The first authorization grant was created before the personal
+			// organization role existed. Repeat the authorization exactly
+			// once with fresh state/nonce; it now sees the organization role.
+			if string(c.Cookie(bff.ReauthCookieName)) == "1" {
+				a.clearBFFCookie(c, bff.ReauthCookieName, bff.TransactionCookiePath, true)
+				a.bffError(c, bff.ErrOrganizationScope)
+				return
+			}
+			a.bffCookie(c, bff.ReauthCookieName, "1", 120, bff.TransactionCookiePath, true)
+			c.Redirect(http.StatusFound, []byte("/drive/auth/login"))
+			return
+		}
 		a.bffError(c, e)
 		return
 	}
 	a.clearBFFCookie(c, bff.TransactionCookieName, bff.TransactionCookiePath, true)
+	a.clearBFFCookie(c, bff.ReauthCookieName, bff.TransactionCookiePath, true)
 	a.bffCookie(c, bff.SessionCookieName, result.SessionID, result.MaxAge, bff.SessionCookiePath, true)
 	a.bffCookie(c, bff.CSRFCookieName, result.CSRF, result.MaxAge, bff.SessionCookiePath, false)
 	c.Redirect(http.StatusFound, []byte("/drive/"))

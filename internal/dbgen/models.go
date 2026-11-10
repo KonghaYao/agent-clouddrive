@@ -107,6 +107,14 @@ type BatchOperation struct {
 	LeaseToken       int64              `json:"lease_token"`
 }
 
+type BffPersonalOrganization struct {
+	Issuer         string             `json:"issuer"`
+	Subject        string             `json:"subject"`
+	OrganizationID string             `json:"organization_id"`
+	CreatedAt      pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt      pgtype.Timestamptz `json:"updated_at"`
+}
+
 type BffSession struct {
 	SessionHash     []byte             `json:"session_hash"`
 	Issuer          string             `json:"issuer"`
@@ -118,6 +126,7 @@ type BffSession struct {
 	AccessExpiresAt pgtype.Timestamptz `json:"access_expires_at"`
 	CreatedAt       pgtype.Timestamptz `json:"created_at"`
 	UpdatedAt       pgtype.Timestamptz `json:"updated_at"`
+	OrganizationID  *string            `json:"organization_id"`
 }
 
 type ConversionHead struct {

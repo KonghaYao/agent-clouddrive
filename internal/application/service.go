@@ -25,6 +25,7 @@ type Service struct {
 	Original         ports.OriginalStore
 	Artifacts        ports.ArtifactStore
 	Identity         ports.IdentityAdapter
+	V2Identity       ports.IdentityAdapter
 	Search           ports.SearchIndex
 	Converter        ports.Converter
 	Preview          ports.Converter
@@ -67,6 +68,9 @@ func (s *Service) Authenticate(ctx context.Context, bearer string, agent bool) (
 func (s *Service) AuthenticateReadOnly(ctx context.Context, bearer string, agent bool) (Actor, error) {
 	return access.New(s.deps()).AuthenticateReadOnly(ctx, bearer, agent)
 }
+func (s *Service) AuthenticateV2(ctx context.Context, bearer string) (Actor, error) {
+	return access.New(s.deps()).AuthenticateV2(ctx, bearer)
+}
 func (s *Service) Me(ctx context.Context, a Actor) (Object, error) {
 	return access.New(s.deps()).Me(ctx, a)
 }
@@ -100,10 +104,33 @@ func (s *Service) ReadContent(ctx context.Context, a Actor, fid, vid string, rng
 	return access.New(s.deps()).OriginalVersion(ctx, owner, subjectToken, fid, vid, rng)
 }
 
+// delegatedCredential routes a background credential request by issuer. The
+// v1 Keycloak adapter remains the default; Logto organization subjects use the
+// v2 adapter, which fails closed unless a narrow local/service credential is
+// explicitly configured.
+func (s *Service) delegatedCredential(ctx context.Context, in ports.DelegationRequest) (ports.Credential, error) {
+	if s.V2Identity != nil && s.Config.BFFIssuer != "" && in.Subject.Issuer == s.Config.BFFIssuer {
+		return s.V2Identity.DelegatedCredential(ctx, in)
+	}
+	if s.Identity == nil {
+		return ports.Credential{}, core.Dependency()
+	}
+	return s.Identity.DelegatedCredential(ctx, in)
+}
+
+// identityForIssuer selects the authoritative adapter for background status
+// checks. It never affects inbound request authentication.
+func (s *Service) identityForIssuer(issuer string) ports.IdentityAdapter {
+	if s.V2Identity != nil && s.Config.BFFIssuer != "" && issuer == s.Config.BFFIssuer {
+		return s.V2Identity
+	}
+	return s.Identity
+}
+
 func (s *Service) deps() core.Deps {
 	return core.Deps{
 		DB: s.DB, Config: s.Config, Original: s.Original,
-		Artifacts: s.Artifacts, Identity: s.Identity, Search: s.Search,
+		Artifacts: s.Artifacts, Identity: s.Identity, V2Identity: s.V2Identity, Search: s.Search,
 		Converter: s.Converter, Preview: s.Preview, Delegation: s.Delegation,
 		MasterKeyStatus: s.MasterKeyStatus, SpaceProvisioner: s.SpaceProvisioner,
 	}

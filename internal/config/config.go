@@ -66,6 +66,19 @@ type Config struct {
 	BFFTransactionTTL        time.Duration
 	BFFInsecureCookie        bool
 
+	// Logto Management API client used only for first-login personal
+	// organization provisioning. Credentials are loaded from a 0600 file or
+	// environment and are never logged.
+	LogtoManagementURL          string
+	LogtoManagementResource     string
+	LogtoManagementClientID     string
+	LogtoManagementClientSecret string
+
+	// Local original store is a loopback-only preview/test facility. It is
+	// never selected for a non-local public origin.
+	LocalOriginalStore bool
+	LocalOriginalRoot  string
+
 	// External write credentials are a separate, independently verified
 	// capability. They are never used for background jobs or inbound auth.
 	ExternalWriteEnabled         bool
@@ -95,6 +108,8 @@ const (
 	// These are the optional drive scopes configured on the interactive web
 	// client in deploy/compose/keycloak/clouddrive-realm.template.json.
 	defaultDriveScopes           = "drive.read,drive.write,drive.delete,drive.restore,drive.convert,drive.share.request,drive.feedback"
+	organizationsScope           = "urn:logto:scope:organizations"
+	defaultBFFScopes             = "openid profile email offline_access " + organizationsScope + " " + defaultDriveScopes
 	defaultServiceScope          = "drive.read"
 	defaultWriteServiceScopes    = "drive.read,drive.write"
 	defaultSpaceProvisionerScope = "openid"
@@ -239,6 +254,51 @@ type bffCredentialsFile struct {
 	} `json:"apps"`
 }
 
+func localPublicHost(raw string) bool {
+	u, e := url.Parse(raw)
+	if e != nil || u.Hostname() == "" {
+		return false
+	}
+	host := strings.ToLower(u.Hostname())
+	return host == "localhost" || strings.HasSuffix(host, ".localhost") || loopbackHost(host)
+}
+
+// loadManagementCredentials reads the provisioner M2M client. Explicit
+// DRIVE_LOGTO_MANAGEMENT_* values win; otherwise the shared credentials file
+// written by deploy/v2/provision.py is used (apps.provisioner).
+func loadManagementCredentials() (string, string, error) {
+	clientID := os.Getenv("DRIVE_LOGTO_MANAGEMENT_CLIENT_ID")
+	clientSecret, e := Secret("DRIVE_LOGTO_MANAGEMENT_CLIENT_SECRET")
+	if e != nil {
+		return "", "", e
+	}
+	path := os.Getenv("DRIVE_LOGTO_MANAGEMENT_CREDENTIALS_FILE")
+	if path == "" {
+		path = os.Getenv("DRIVE_BFF_CREDENTIALS_FILE")
+	}
+	if path != "" && (clientID == "" || clientSecret == "") {
+		b, e := os.ReadFile(path)
+		if e != nil {
+			return "", "", e
+		}
+		if len(b) > 64<<10 {
+			return "", "", errors.New("Logto Management API credentials file is too large")
+		}
+		var data bffCredentialsFile
+		if json.Unmarshal(b, &data) != nil {
+			return "", "", errors.New("Logto Management API credentials file must be JSON")
+		}
+		provisioner := data.Apps["provisioner"]
+		if clientID == "" {
+			clientID = provisioner.ClientID
+		}
+		if clientSecret == "" {
+			clientSecret = provisioner.ClientSecret
+		}
+	}
+	return clientID, clientSecret, nil
+}
+
 func loadBFFCredentials() (string, string, error) {
 	clientID := os.Getenv("DRIVE_BFF_CLIENT_ID")
 	clientSecret, e := Secret("DRIVE_BFF_CLIENT_SECRET")
@@ -292,7 +352,18 @@ func parseMasterKeys() (map[string]string, error) {
 	}
 	return keys, nil
 }
-func Load() (Config, error) {
+
+// Load reads the complete configuration, including the optional browser BFF.
+// It is used by the API command only. Worker and maintenance use LoadService,
+// which does not require BFF-only settings.
+func Load() (Config, error) { return load(true) }
+
+// LoadService reads configuration for non-browser commands. The BFF is never
+// initialized by those commands, so missing DRIVE_BFF_* values must not block
+// startup.
+func LoadService() (Config, error) { return load(false) }
+
+func load(requireBFF bool) (Config, error) {
 	c := Config{DatabaseURL: env("DRIVE_DATABASE_URL", ""), NATSURL: env("DRIVE_NATS_URL", "nats://nats:4222"), NATSStream: env("DRIVE_NATS_STREAM", "CLOUDDRIVE"), Listen: env("DRIVE_LISTEN", ":8080"), MCPListen: env("DRIVE_MCP_LISTEN", ":8081"), PublicURL: env("DRIVE_PUBLIC_URL", "http://localhost:8080"), MCPURL: env("DRIVE_MCP_PUBLIC_URL", "http://localhost:8080/mcp"), OIDCIssuer: env("DRIVE_OIDC_ISSUER", ""), Audience: env("DRIVE_OAUTH_AUDIENCE", "agent-clouddrive"), WebClientID: env("DRIVE_WEB_CLIENT_ID", "clouddrive-web"), OCISURL: env("DRIVE_OCIS_INTERNAL_URL", "http://ocis:9200"), OCISAudience: env("DRIVE_OCIS_AUDIENCE", "ocis"), TrashDir: env("DRIVE_TRASH_RESERVED_DIR", ".clouddrive-retained"), ArtifactRoot: env("DRIVE_ARTIFACT_LOCAL_ROOT", "/data/artifacts"), StorageMode: env("DRIVE_STORAGE_MODE", "s3"), MeiliURL: env("DRIVE_MEILI_URL", "http://meilisearch:7700"), MeiliIndex: env("DRIVE_MEILI_INDEX", "clouddrive"), AnyDocURL: env("DRIVE_ANYDOC_URL", "http://anydoc:8090"), OCRURL: env("DRIVE_OCR_URL", "http://paddleocr:8090"), PreviewURL: env("DRIVE_PREVIEW_INTERNAL_URL", "http://preview:8090"), NodeID: env("DRIVE_NODE_ID", "single-node"), AllowedOrigins: strings.Split(env("DRIVE_ALLOWED_ORIGINS", "http://localhost:8080"), ","), UploadMax: integer("DRIVE_UPLOAD_MAX_BYTES", 20<<30), ConvertMax: integer("DRIVE_CONVERT_MAX_BYTES", 100<<20), DefaultQuota: integer("DRIVE_DEFAULT_QUOTA_BYTES", 100<<30), ConvertPages: int(integer("DRIVE_CONVERT_MAX_PAGES", 500)), Lease: time.Duration(integer("DRIVE_JOB_LEASE_SECONDS", 300)) * time.Second, AllowUnverifiedOCIS: os.Getenv("DRIVE_OCIS_INTEGRATION_VERIFIED") == "true"}
 	c.PipelineVersion = env("DRIVE_CONVERTER_PIPELINE_VERSION", "clouddrive-converter/1.0.0;anydoc/0.2.4;pypdf/6.10.0;pypdfium2/5.14.0;Pillow/12.3.0;CairoSVG/2.8.2;paddleocr/3.3.2;paddlepaddle/3.2.2")
 	c.DelegationVerified = os.Getenv("DRIVE_DELEGATION_VERIFIED") == "true"
@@ -474,12 +545,29 @@ func Load() (Config, error) {
 		provider = "logto"
 	}
 	c.AuthProvider = provider
-	c.BFFEnabled = bffFlag || provider == "logto"
-	if c.BFFEnabled {
-		c.BFFInsecureCookie = truthy("DRIVE_BFF_INSECURE_COOKIE")
-		allowHTTP := c.BFFInsecureCookie
+	c.BFFEnabled = requireBFF && (bffFlag || provider == "logto")
+	if !requireBFF {
+		c.BFFEnabled = false
+	}
+	allowHTTP := truthy("DRIVE_BFF_INSECURE_COOKIE")
+	if provider == "logto" {
+		// The v2 API identity needs the issuer and audience in every command,
+		// including the worker. The remaining BFF-only values are validated
+		// below and required only by the API process.
+		c.BFFInsecureCookie = allowHTTP
 		c.BFFIssuer = strings.TrimRight(env("DRIVE_BFF_ISSUER", ""), "/")
 		c.BFFPublicURL = strings.TrimRight(env("DRIVE_BFF_PUBLIC_URL", c.PublicURL), "/")
+		c.BFFAudience = env("DRIVE_BFF_API_AUDIENCE", "")
+		if !requireBFF {
+			if c.BFFIssuer != "" && !secureBFFURL(c.BFFIssuer, allowHTTP) {
+				return c, errors.New("DRIVE_BFF_ISSUER must be an https URL (http is allowed only for loopback tests with DRIVE_BFF_INSECURE_COOKIE=1)")
+			}
+			if c.BFFAudience != "" && !secureBFFURL(c.BFFAudience, allowHTTP) {
+				return c, errors.New("DRIVE_BFF_API_AUDIENCE must be an absolute https URL")
+			}
+		}
+	}
+	if c.BFFEnabled {
 		if !secureBFFURL(c.BFFIssuer, allowHTTP) {
 			return c, errors.New("DRIVE_BFF_ISSUER must be an https URL (http is allowed only for loopback tests with DRIVE_BFF_INSECURE_COOKIE=1)")
 		}
@@ -526,15 +614,21 @@ func Load() (Config, error) {
 		if len(c.BFFClientID) > 256 || strings.ContainsAny(c.BFFClientID, "\x00\r\n\t") || len(c.BFFClientSecret) > 4096 {
 			return c, errors.New("DRIVE_BFF_CLIENT_ID or DRIVE_BFF_CLIENT_SECRET is invalid")
 		}
-		c.BFFScopes = scopeList("DRIVE_BFF_SCOPES", "openid profile email offline_access "+defaultDriveScopes)
-		hasOpenID := false
+		c.BFFScopes = scopeList("DRIVE_BFF_SCOPES", defaultBFFScopes)
+		hasOpenID, hasOrganizations := false, false
 		for _, scope := range c.BFFScopes {
 			if scope == "openid" {
 				hasOpenID = true
 			}
+			if scope == organizationsScope {
+				hasOrganizations = true
+			}
 		}
 		if !hasOpenID {
 			return c, errors.New("DRIVE_BFF_SCOPES must contain openid")
+		}
+		if !hasOrganizations {
+			return c, errors.New("DRIVE_BFF_SCOPES must contain " + organizationsScope)
 		}
 		c.BFFSessionTTL = time.Duration(positive(integer("DRIVE_BFF_SESSION_TTL_SECONDS", 28800), 28800)) * time.Second
 		c.BFFTransactionTTL = time.Duration(positive(integer("DRIVE_BFF_TRANSACTION_TTL_SECONDS", 600), 600)) * time.Second
@@ -552,6 +646,40 @@ func Load() (Config, error) {
 		if e != nil {
 			return c, e
 		}
+		c.LogtoManagementURL = strings.TrimRight(env("DRIVE_LOGTO_MANAGEMENT_URL", ""), "/")
+		if c.LogtoManagementURL == "" || !httpBaseURL(c.LogtoManagementURL) {
+			return c, errors.New("DRIVE_LOGTO_MANAGEMENT_URL must be an http(s) origin for the internal Logto Core")
+		}
+		c.LogtoManagementResource = env("DRIVE_LOGTO_MANAGEMENT_RESOURCE", "https://default.logto.app/api")
+		if strings.TrimSpace(c.LogtoManagementResource) == "" || strings.ContainsAny(c.LogtoManagementResource, "\x00\r\n\t ") {
+			return c, errors.New("DRIVE_LOGTO_MANAGEMENT_RESOURCE must be a non-empty resource indicator")
+		}
+		c.LogtoManagementClientID, c.LogtoManagementClientSecret, e = loadManagementCredentials()
+		if e != nil {
+			return c, e
+		}
+		if c.LogtoManagementClientID == "" || c.LogtoManagementClientSecret == "" {
+			return c, errors.New("Logto Management API credentials are required when the BFF is enabled (DRIVE_LOGTO_MANAGEMENT_CLIENT_ID/SECRET or a credentials file)")
+		}
+		if len(c.LogtoManagementClientID) > 256 || strings.ContainsAny(c.LogtoManagementClientID, "\x00\r\n\t") || len(c.LogtoManagementClientSecret) > 4096 {
+			return c, errors.New("Logto Management API client ID or secret is invalid")
+		}
+	}
+	if c.StorageMode == "local" {
+		c.LocalOriginalRoot = env("DRIVE_LOCAL_ORIGINAL_ROOT", "/tmp/clouddrive-originals")
+	}
+	if strings.EqualFold(os.Getenv("DRIVE_ORIGINAL_STORE"), "local") {
+		if c.StorageMode != "local" {
+			return c, errors.New("DRIVE_ORIGINAL_STORE=local requires DRIVE_STORAGE_MODE=local")
+		}
+		publicURL := c.BFFPublicURL
+		if publicURL == "" {
+			publicURL = c.PublicURL
+		}
+		if !localPublicHost(publicURL) {
+			return c, errors.New("DRIVE_ORIGINAL_STORE=local is allowed only for a localhost public URL")
+		}
+		c.LocalOriginalStore = true
 	}
 	if c.DatabaseURL == "" {
 		return c, errors.New("DRIVE_DATABASE_URL is required")

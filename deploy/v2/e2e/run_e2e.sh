@@ -1,0 +1,100 @@
+#!/usr/bin/env bash
+# Repeatable local v2 e2e:
+#   setup -> compose data plane -> migrations -> Logto provisioning ->
+#   host API/worker/Web -> dedicated user -> public negative checks ->
+#   real Chrome login/upload/search/download/share/logout.
+#
+# No secret is printed. Requires Docker Desktop, openssl, Go, Node, and the
+# system Google Chrome; playwright-core comes from web/node_modules.
+set -euo pipefail
+
+E2E_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+V2_DIR="$(cd "$E2E_DIR/.." && pwd)"
+ROOT="$(cd "$V2_DIR/../.." && pwd)"
+RUNTIME="${DRIVE_E2E_RUNTIME:-/tmp/clouddrive-v2-e2e}"
+PUBLIC="${DRIVE_E2E_BASE_URL:-https://drive.localhost}"
+WEB_UPSTREAM="${DRIVE_E2E_WEB_UPSTREAM:-http://host.docker.internal:5173}"
+API_UPSTREAM="${DRIVE_E2E_API_UPSTREAM:-http://host.docker.internal:8080}"
+GOTOOLCHAIN="${GOTOOLCHAIN:-go1.25.0}"
+export GOTOOLCHAIN
+
+mkdir -p "$RUNTIME/logs"
+chmod 700 "$RUNTIME" "$RUNTIME/logs"
+
+cleanup() {
+  for pid in "${API_PID:-}" "${WORKER_PID:-}" "${WEB_PID:-}"; do
+    [ -n "$pid" ] && kill "$pid" 2>/dev/null || true
+  done
+}
+trap cleanup EXIT
+
+echo "== setup =="
+python3 "$V2_DIR/setup.py" --self-signed --public-url "$PUBLIC" \
+  --web-upstream "$WEB_UPSTREAM" --api-upstream "$API_UPSTREAM" \
+  --gateway-bind-address 127.0.0.1 --logto-admin-endpoint http://localhost:3002
+
+echo "== compose =="
+cd "$V2_DIR"
+docker compose -f compose.yaml -f e2e/compose.override.yaml up -d
+docker compose -f compose.yaml -f e2e/compose.override.yaml up -d --force-recreate gateway
+for _ in $(seq 1 60); do
+  healthy=$(docker compose -f compose.yaml -f e2e/compose.override.yaml ps --format '{{.Service}} {{.Health}}')
+  if printf '%s\n' "$healthy" | grep -qx 'postgres healthy' && printf '%s\n' "$healthy" | grep -qx 'logto healthy'; then
+    break
+  fi
+  sleep 2
+done
+
+echo "== migrate =="
+cd "$ROOT"
+source "$E2E_DIR/env.sh"
+"$E2E_DIR/bootstrap_provisioner.sh"
+PROVISIONER_CREDENTIALS="$RUNTIME/provisioner-credentials.json"
+python3 - "$V2_DIR/secrets/logto-app-secrets.json" "$PROVISIONER_CREDENTIALS" <<'PY'
+import json, sys
+from pathlib import Path
+source, target = map(Path, sys.argv[1:3])
+app = json.loads(source.read_text())["apps"]["provisioner"]
+target.write_text(json.dumps({"client_id": app["client_id"], "client_secret": app["client_secret"]}))
+target.chmod(0o600)
+PY
+LOGTO_MANAGEMENT_CREDENTIALS_FILE="$PROVISIONER_CREDENTIALS" \
+  python3 deploy/v2/provision.py --public-url "$PUBLIC" --management-url "${DRIVE_LOGTO_MANAGEMENT_URL:-http://127.0.0.1:3001}"
+rm -f "$PROVISIONER_CREDENTIALS"
+go run ./cmd/maintenance migrate
+
+echo "== build =="
+VITE_AUTH_MODE=logto npm --prefix web run build
+mkdir -p "$RUNTIME/bin"
+go build -o "$RUNTIME/bin/api" ./cmd/api
+go build -o "$RUNTIME/bin/worker" ./cmd/worker
+
+echo "== start host services =="
+pkill -f "$RUNTIME/bin/api" 2>/dev/null || true
+pkill -f "$RUNTIME/bin/worker" 2>/dev/null || true
+pkill -f "deploy/v2/e2e/serve_web.py" 2>/dev/null || true
+sleep 1
+"$RUNTIME/bin/api" >"$RUNTIME/logs/api.log" 2>&1 &
+API_PID=$!
+"$RUNTIME/bin/worker" >"$RUNTIME/logs/worker.log" 2>&1 &
+WORKER_PID=$!
+python3 deploy/v2/e2e/serve_web.py >"$RUNTIME/logs/web.log" 2>&1 &
+WEB_PID=$!
+for _ in $(seq 1 60); do
+  if curl -fsS http://127.0.0.1:8080/healthz >/dev/null 2>&1 && curl -fsS http://127.0.0.1:5173/healthz >/dev/null 2>&1; then
+    break
+  fi
+  sleep 1
+done
+curl -fsS http://127.0.0.1:8080/healthz >/dev/null || { echo "API failed to start"; tail -20 "$RUNTIME/logs/api.log"; exit 1; }
+
+echo "== dedicated user =="
+python3 deploy/v2/e2e/create_user.py \
+  --credentials-file "$V2_DIR/secrets/logto-app-secrets.json" \
+  --output "$RUNTIME/user.json"
+
+echo "== negative checks =="
+DRIVE_E2E_USER_FILE="$RUNTIME/user.json" DRIVE_E2E_BASE_URL="$PUBLIC" python3 deploy/v2/e2e/negative_checks.py
+
+echo "== browser e2e =="
+DRIVE_E2E_USER_FILE="$RUNTIME/user.json" DRIVE_E2E_BASE_URL="$PUBLIC" node deploy/v2/e2e/browser_e2e.mjs

@@ -1,0 +1,15 @@
+# Loopback-only port mappings for the host-run API/worker e2e stack.
+# Production deployments use compose.yaml without this override.
+services:
+  postgres:
+    ports:
+      - "127.0.0.1:55432:5432"
+  nats-v2:
+    ports:
+      - "127.0.0.1:4222:4222"
+  meilisearch-v2:
+    ports:
+      - "127.0.0.1:7700:7700"
+  rustfs-v2:
+    ports:
+      - "127.0.0.1:9000:9000"
