@@ -88,7 +88,7 @@ func TestRepairPreviewHTTPVersionSelection(t *testing.T) {
 		t.Fatal(e)
 	}
 	defer store.Close()
-	service := &application.Service{DB: pool, Identity: repairPreviewIdentity{}, Artifacts: store, Config: config.Config{PublicURL: "https://drive.test", MCPURL: "https://drive.test/mcp", WebClientID: "web", DefaultQuota: 1 << 30, AllowedOrigins: []string{"https://drive.test"}, PipelineVersion: "repair-http-preview/1", ConvertPages: 10}}
+	service := &application.Service{DB: pool, Identity: repairPreviewIdentity{}, Artifacts: store, Config: config.Config{PublicURL: "https://drive.test", OIDCIssuer: "test", MCPURL: "https://drive.test/mcp", WebClientID: "web", DefaultQuota: 1 << 30, AllowedOrigins: []string{"https://drive.test"}, PipelineVersion: "repair-http-preview/1", ConvertPages: 10}}
 
 	ownerActor := application.Actor{Principal: domain.Principal{ID: owner, Type: domain.ActorUser, Active: true, StatusVerified: true, Scopes: domain.AllScopes()}, Subject: ports.Subject{Issuer: "test", Subject: "repair-http-owner"}, Interactive: true}
 	for _, vid := range []string{old, newer} {

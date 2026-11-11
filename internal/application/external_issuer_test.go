@@ -27,6 +27,7 @@ func TestIdentitySyncSkipsUnsupportedExternalIssuer(t *testing.T) {
 		t.Fatal(e)
 	}
 	s.Identity = externalIssuerIdentity{}
+	s.Config.ExternalSpaceIssuers = []string{"external-idp"}
 	if e := s.syncIdentityEvents(ctx); e != nil {
 		t.Fatalf("unsupported external issuer must not fail the whole sync: %v", e)
 	}

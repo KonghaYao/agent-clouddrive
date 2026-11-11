@@ -126,7 +126,9 @@ func (s *Service) ApproveShare(ctx context.Context, a Actor, rid string) (any, e
 		return nil, e
 	}
 	if raw != "" {
-		grant["url"] = strings.TrimRight(s.Config.PublicURL, "/") + "/s/" + raw
+		public := strings.TrimRight(s.Config.PublicURL, "/") + "/s/" + raw
+		grant["url"] = public
+		grant["public_url"] = public
 	}
 	return grant, nil
 }
@@ -153,7 +155,7 @@ func (s *Service) Shared(ctx context.Context, a Actor) (any, error) {
 	if e := access.New(s.deps()).Scope(a, "drive.read"); e != nil {
 		return nil, e
 	}
-	groups, e := s.Identity.Groups(ctx, a.Subject.Issuer, a.Subject.Subject)
+	groups, e := s.subjectGroups(ctx, a.Subject)
 	if e != nil {
 		return nil, dependency()
 	}
@@ -163,7 +165,7 @@ func (s *Service) Shared(ctx context.Context, a Actor) (any, error) {
 	}
 	out := []Object{}
 	for _, r := range rows {
-		status, e := s.Identity.SubjectStatus(ctx, str(r, "issuer"), str(r, "subject"))
+		status, e := s.subjectStatus(ctx, str(r, "issuer"), str(r, "subject"))
 		if e != nil {
 			return nil, dependency()
 		}
@@ -198,7 +200,7 @@ func (s *Service) SharedFile(ctx context.Context, a Actor, fid, vid string, acti
 	if e := access.New(s.deps()).Scope(a, "drive.read"); e != nil {
 		return nil, ports.Subject{}, e
 	}
-	groups, e := s.Identity.Groups(ctx, a.Subject.Issuer, a.Subject.Subject)
+	groups, e := s.subjectGroups(ctx, a.Subject)
 	if e != nil {
 		return nil, ports.Subject{}, dependency()
 	}
@@ -212,7 +214,7 @@ func (s *Service) SharedFile(ctx context.Context, a Actor, fid, vid string, acti
 			continue
 		}
 		fm, _ := row["file"].(map[string]any)
-		status, e := s.Identity.SubjectStatus(ctx, str(row, "owner_issuer"), str(row, "owner_subject"))
+		status, e := s.subjectStatus(ctx, str(row, "owner_issuer"), str(row, "owner_subject"))
 		if e != nil {
 			return nil, ports.Subject{}, dependency()
 		}

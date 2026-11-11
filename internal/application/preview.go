@@ -37,7 +37,7 @@ func (s *Service) linkFile(ctx context.Context, raw, vid string) (Object, ports.
 	}
 	f, _ := row["file"].(map[string]any)
 	sub := ports.Subject{Issuer: str(row, "issuer"), Subject: str(row, "subject")}
-	status, e := s.Identity.SubjectStatus(ctx, sub.Issuer, sub.Subject)
+	status, e := s.subjectStatus(ctx, sub.Issuer, sub.Subject)
 	if e != nil {
 		return nil, sub, dependency()
 	}
@@ -245,7 +245,7 @@ func (s *Service) ReadTicket(ctx context.Context, raw string, rng *ports.ByteRan
 		return ports.Content{}, denied()
 	}
 	sub := ports.Subject{Issuer: str(r, "issuer"), Subject: str(r, "subject")}
-	status, e := s.Identity.SubjectStatus(ctx, sub.Issuer, sub.Subject)
+	status, e := s.subjectStatus(ctx, sub.Issuer, sub.Subject)
 	if e != nil {
 		return ports.Content{}, dependency()
 	}

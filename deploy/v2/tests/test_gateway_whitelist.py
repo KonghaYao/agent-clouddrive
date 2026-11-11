@@ -89,6 +89,7 @@ class GatewayWhitelistTests(unittest.TestCase):
             "^~ /drive/",
             "= /v2",
             "^~ /v2/",
+            "^~ /s/",
             "= /oidc",
             "^~ /oidc/",
             "= /sign-in",
@@ -124,6 +125,8 @@ class GatewayWhitelistTests(unittest.TestCase):
         self.assertIn("proxy_pass $drive_api_upstream;", self.routes.match("/drive/bff/v1/files"))
         self.assertIn("proxy_pass $drive_api_upstream;", self.routes.match("/v2"))
         self.assertIn("proxy_pass $drive_api_upstream;", self.routes.match("/v2/files"))
+        self.assertIn("proxy_pass $drive_api_upstream;", self.routes.match("/s/share-token"))
+        self.assertIn("proxy_pass $drive_api_upstream;", self.routes.match("/s/share-token/pages/1"))
         for path in (
             "/oidc",
             "/oidc/.well-known/openid-configuration",
