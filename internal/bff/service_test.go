@@ -39,6 +39,13 @@ type fakeProvider struct {
 	refreshed     []string
 	refreshedOrgs []string
 	refreshDelay  time.Duration
+
+	endSessionURL      string
+	endSessionErr      error
+	endSessionCalls    int
+	endSessionHint     string
+	endSessionRedirect string
+	endSessionState    string
 }
 
 func (f *fakeProvider) AuthorizationURL(_ context.Context, state, nonce, challenge, redirect string) (string, error) {
@@ -67,12 +74,18 @@ func (f *fakeProvider) Revoke(_ context.Context, token string) error {
 	f.revoked = append(f.revoked, token)
 	return f.revokeErr
 }
+func (f *fakeProvider) EndSessionURL(_ context.Context, idTokenHint, postLogoutRedirectURI, state string) (string, error) {
+	f.endSessionCalls++
+	f.endSessionHint, f.endSessionRedirect, f.endSessionState = idTokenHint, postLogoutRedirectURI, state
+	return f.endSessionURL, f.endSessionErr
+}
 
 type memStore struct {
 	mu         sync.Mutex
 	sessions   map[string]Session
 	orgs       map[string]string
 	failCreate bool
+	failDelete bool
 	deletes    int
 }
 
@@ -140,6 +153,9 @@ func (m *memStore) Get(_ context.Context, hash []byte) (Session, error) {
 func (m *memStore) Delete(_ context.Context, hash []byte) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.failDelete {
+		return errors.New("db down")
+	}
 	delete(m.sessions, string(hash))
 	m.deletes++
 	return nil
@@ -180,7 +196,8 @@ func newFixture(t *testing.T) (*Service, *fakeProvider, *memStore, time.Time) {
 	t.Helper()
 	now := time.Unix(1800000000, 0)
 	provider := &fakeProvider{
-		authURL: "https://idp.test/oidc/auth",
+		authURL:       "https://idp.test/oidc/auth",
+		endSessionURL: "https://idp.test/oidc/session/end",
 		tokens: ports.TokenSet{
 			AccessToken:  "access-secret",
 			RefreshToken: "refresh-secret",
@@ -318,18 +335,22 @@ func TestTransactionAndSessionExpiry(t *testing.T) {
 func TestLogoutRequiresCSRFAndDeletesSession(t *testing.T) {
 	service, provider, store, _ := newFixture(t)
 	login, tx := beginLogin(t, service, provider)
-	result, e := service.CompleteLogin(context.Background(), login.Cookie, tx.State, "code")
+	loginResult, e := service.CompleteLogin(context.Background(), login.Cookie, tx.State, "code")
 	if e != nil {
 		t.Fatal(e)
 	}
-	if e := service.Logout(context.Background(), result.SessionID, "wrong-csrf"); !errors.Is(e, ErrCSRF) {
+	if _, e := service.Logout(context.Background(), loginResult.SessionID, "wrong-csrf"); !errors.Is(e, ErrCSRF) {
 		t.Fatalf("wrong CSRF accepted: %v", e)
 	}
 	if len(store.sessions) != 1 {
 		t.Fatal("wrong CSRF deleted the session")
 	}
+	if provider.endSessionCalls != 0 {
+		t.Fatal("wrong CSRF built an end-session URL")
+	}
 	provider.revokeErr = ports.ErrUnavailable
-	if e := service.Logout(context.Background(), result.SessionID, result.CSRF); e != nil {
+	result, e := service.Logout(context.Background(), loginResult.SessionID, loginResult.CSRF)
+	if e != nil {
 		t.Fatalf("best-effort revoke failure blocked logout: %v", e)
 	}
 	if len(store.sessions) != 0 {
@@ -337,6 +358,180 @@ func TestLogoutRequiresCSRFAndDeletesSession(t *testing.T) {
 	}
 	if len(provider.revoked) != 1 || provider.revoked[0] != "refresh-secret" {
 		t.Fatalf("refresh token not revoked: %#v", provider.revoked)
+	}
+	if !result.SSOLogout || result.URL != provider.endSessionURL || result.State == "" {
+		t.Fatalf("logout result missing SSO navigation: %+v", result)
+	}
+	if provider.endSessionRedirect != service.cfg.PostLogoutRedirectURI || provider.endSessionState != result.State {
+		t.Fatalf("end-session arguments wrong: %+v", provider)
+	}
+	if result.URL == "" || strings.Contains(result.URL, "access-secret") || strings.Contains(result.URL, "refresh-secret") {
+		t.Fatalf("logout URL leaked token material: %q", result.URL)
+	}
+}
+
+func TestCallbackStoresEncryptedIDTokenForLogoutHint(t *testing.T) {
+	service, provider, store, _ := newFixture(t)
+	login, tx := beginLogin(t, service, provider)
+	loginResult, e := service.CompleteLogin(context.Background(), login.Cookie, tx.State, "code")
+	if e != nil {
+		t.Fatal(e)
+	}
+	hash := sha256.Sum256([]byte(loginResult.SessionID))
+	stored, e := store.Get(context.Background(), hash[:])
+	if e != nil {
+		t.Fatal(e)
+	}
+	if len(stored.IDTokenEnc) == 0 || strings.Contains(string(stored.IDTokenEnc), "id-token") {
+		t.Fatalf("ID token not encrypted at rest: %x", stored.IDTokenEnc)
+	}
+	result, e := service.Logout(context.Background(), loginResult.SessionID, loginResult.CSRF)
+	if e != nil {
+		t.Fatal(e)
+	}
+	if provider.endSessionHint != "id-token" {
+		t.Fatalf("opaque ID token was not offered as hint: %q", provider.endSessionHint)
+	}
+	if !result.SSOLogout {
+		t.Fatal("SSO logout URL not reported")
+	}
+}
+
+func TestLogoutOmitsExpiredAndOversizedIDTokenHints(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		token func(now time.Time) string
+	}{
+		{name: "expired", token: func(now time.Time) string { return jwtWithExpiry("idp.test", now.Add(-time.Minute)) }},
+		{name: "within skew", token: func(now time.Time) string { return jwtWithExpiry("idp.test", now.Add(10*time.Second)) }},
+		{name: "oversized", token: func(time.Time) string { return strings.Repeat("a", logoutHintMaxBytes+1) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			service, provider, store, now := newFixture(t)
+			provider.tokens.IDToken = tc.token(now)
+			login, tx := beginLogin(t, service, provider)
+			loginResult, e := service.CompleteLogin(context.Background(), login.Cookie, tx.State, "code")
+			if e != nil {
+				t.Fatal(e)
+			}
+			result, e := service.Logout(context.Background(), loginResult.SessionID, loginResult.CSRF)
+			if e != nil {
+				t.Fatal(e)
+			}
+			if provider.endSessionHint != "" {
+				t.Fatalf("unsafe hint was sent: %q", provider.endSessionHint)
+			}
+			if !result.SSOLogout || len(store.sessions) != 0 {
+				t.Fatalf("client_id-only fallback failed: %+v sessions=%d", result, len(store.sessions))
+			}
+		})
+	}
+	// A parseable token that is still valid is sent unchanged.
+	_, _, _, now := newFixture(t)
+	valid := jwtWithExpiry("idp.test", now.Add(time.Hour))
+	if got := logoutHint(valid, now); got != valid {
+		t.Fatalf("valid hint dropped: %q", got)
+	}
+	if got := logoutHint("opaque-token", now); got != "opaque-token" {
+		t.Fatalf("opaque hint dropped: %q", got)
+	}
+	if got := logoutHint("", now); got != "" {
+		t.Fatalf("empty hint became %q", got)
+	}
+}
+
+func jwtWithExpiry(issuer string, expires time.Time) string {
+	header := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"none"}`))
+	payload, _ := json.Marshal(map[string]any{"iss": issuer, "sub": "user-1", "exp": expires.Unix()})
+	return header + "." + base64.RawURLEncoding.EncodeToString(payload) + ".signature"
+}
+
+func TestLogoutDegradesWhenEndSessionUnavailable(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+		url  string
+	}{
+		{name: "provider error", err: ports.ErrUnavailable},
+		{name: "no endpoint", url: ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			service, provider, store, _ := newFixture(t)
+			login, tx := beginLogin(t, service, provider)
+			loginResult, e := service.CompleteLogin(context.Background(), login.Cookie, tx.State, "code")
+			if e != nil {
+				t.Fatal(e)
+			}
+			provider.endSessionErr, provider.endSessionURL = tc.err, tc.url
+			result, e := service.Logout(context.Background(), loginResult.SessionID, loginResult.CSRF)
+			if e != nil {
+				t.Fatalf("local logout failed: %v", e)
+			}
+			if result.SSOLogout || result.URL != "" {
+				t.Fatalf("unavailable SSO logout reported success: %+v", result)
+			}
+			if len(store.sessions) != 0 {
+				t.Fatal("local logout did not delete the session")
+			}
+		})
+	}
+}
+
+func TestLogoutDeleteFailureKeepsSessionAndSkipsSSO(t *testing.T) {
+	service, provider, store, _ := newFixture(t)
+	login, tx := beginLogin(t, service, provider)
+	loginResult, e := service.CompleteLogin(context.Background(), login.Cookie, tx.State, "code")
+	if e != nil {
+		t.Fatal(e)
+	}
+	store.failDelete = true
+	if _, e := service.Logout(context.Background(), loginResult.SessionID, loginResult.CSRF); !errors.Is(e, ErrUnavailable) {
+		t.Fatalf("delete failure not reported: %v", e)
+	}
+	if provider.endSessionCalls != 0 {
+		t.Fatal("delete failure still built an end-session URL")
+	}
+	store.failDelete = false
+	if len(store.sessions) != 1 {
+		t.Fatal("session disappeared despite delete failure")
+	}
+}
+
+func TestRefreshRotatesOrPreservesIDToken(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		refresh ports.TokenSet
+		want    string
+	}{
+		{name: "rotate", refresh: ports.TokenSet{AccessToken: "refreshed-access", RefreshToken: "rotated-refresh", IDToken: "new-id-token", TokenType: "Bearer"}, want: "new-id-token"},
+		{name: "preserve", refresh: ports.TokenSet{AccessToken: "refreshed-access", RefreshToken: "rotated-refresh", TokenType: "Bearer"}, want: "id-token"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			service, provider, store, now := newFixture(t)
+			login, tx := beginLogin(t, service, provider)
+			loginResult, e := service.CompleteLogin(context.Background(), login.Cookie, tx.State, "code")
+			if e != nil {
+				t.Fatal(e)
+			}
+			tc.refresh.ExpiresAt = now.Add(20 * time.Minute)
+			provider.refreshTokens = tc.refresh
+			service.now = func() time.Time { return now.Add(10 * time.Minute) }
+			if _, e := service.Authorize(context.Background(), loginResult.SessionID, loginResult.CSRF, false); e != nil {
+				t.Fatal(e)
+			}
+			hash := sha256.Sum256([]byte(loginResult.SessionID))
+			stored, e := store.Get(context.Background(), hash[:])
+			if e != nil {
+				t.Fatal(e)
+			}
+			plain, e := service.open(stored.IDTokenEnc, service.sessionAAD(hash[:]))
+			if e != nil || string(plain) != tc.want {
+				t.Fatalf("ID token after refresh = %q err=%v want %q", plain, e, tc.want)
+			}
+			if strings.Contains(string(stored.IDTokenEnc), tc.want) {
+				t.Fatal("ID token stored in plaintext")
+			}
+		})
 	}
 }
 

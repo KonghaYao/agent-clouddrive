@@ -87,9 +87,8 @@ func (p *bffProxy) serve(ctx context.Context, c *app.RequestContext) {
 	sessionID := string(c.Cookie(bff.SessionCookieName))
 	token, e := p.api.BFF.Authorize(ctx, sessionID, string(c.GetHeader("X-CSRF-Token")), !safe)
 	if e != nil {
-		if errors.Is(e, bff.ErrUnauthenticated) {
-			p.api.clearBFFSessionCookies(c)
-		}
+		// Session/CSRF cookies are written only by a successful login callback.
+		// A late 401 must not clear cookies created by another tab.
 		p.api.bffError(c, e)
 		return
 	}
@@ -142,7 +141,6 @@ func (p *bffProxy) serve(ctx context.Context, c *app.RequestContext) {
 	if response.StatusCode == http.StatusUnauthorized {
 		response.Body.Close()
 		_ = p.api.BFF.Invalidate(ctx, sessionID)
-		p.api.clearBFFSessionCookies(c)
 		p.api.bffError(c, bff.ErrUnauthenticated)
 		return
 	}

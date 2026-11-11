@@ -35,6 +35,7 @@ func (p *PostgresStore) Create(ctx context.Context, session Session) error {
 		OrganizationID:  nullableText(session.OrganizationID),
 		AccessTokenEnc:  session.AccessTokenEnc,
 		RefreshTokenEnc: session.RefreshTokenEnc,
+		IDTokenEnc:      session.IDTokenEnc,
 		CsrfHash:        session.CSRFHash,
 		ExpiresAt:       pgtype.Timestamptz{Time: session.ExpiresAt.UTC(), Valid: true},
 		AccessExpiresAt: pgtype.Timestamptz{Time: session.AccessExpiresAt.UTC(), Valid: true},
@@ -63,6 +64,7 @@ func sessionFromRow(row dbgen.BffSession) (Session, error) {
 		OrganizationID:  organizationID,
 		AccessTokenEnc:  row.AccessTokenEnc,
 		RefreshTokenEnc: row.RefreshTokenEnc,
+		IDTokenEnc:      row.IDTokenEnc,
 		CSRFHash:        row.CsrfHash,
 		ExpiresAt:       row.ExpiresAt.Time,
 		AccessExpiresAt: row.AccessExpiresAt.Time,
@@ -124,6 +126,7 @@ func (p *PostgresStore) UpdateLocked(ctx context.Context, sessionHash []byte, fn
 		SessionHash:     sessionHash,
 		AccessTokenEnc:  updated.AccessTokenEnc,
 		RefreshTokenEnc: updated.RefreshTokenEnc,
+		IDTokenEnc:      updated.IDTokenEnc,
 		AccessExpiresAt: pgtype.Timestamptz{Time: updated.AccessExpiresAt.UTC(), Valid: true},
 	}); e != nil {
 		return Session{}, e

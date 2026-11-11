@@ -19,15 +19,6 @@ func (a *API) clearBFFCookie(c *app.RequestContext, name, path string, httpOnly 
 	a.bffCookie(c, name, "", -1, path, httpOnly)
 }
 
-// clearBFFSessionCookies removes only the stale browser session. It must not
-// touch the login-transaction cookies: a late 401 or logout response can
-// arrive after the user has already started a new login, and clearing
-// drive_bff_tx would make that callback fail as an invalid transaction.
-func (a *API) clearBFFSessionCookies(c *app.RequestContext) {
-	a.clearBFFCookie(c, bff.SessionCookieName, bff.SessionCookiePath, true)
-	a.clearBFFCookie(c, bff.CSRFCookieName, bff.SessionCookiePath, false)
-}
-
 func (a *API) bffError(c *app.RequestContext, e error) {
 	switch {
 	case errors.Is(e, bff.ErrInvalidTransaction):
@@ -92,24 +83,29 @@ func (a *API) bffCallback(ctx context.Context, c *app.RequestContext) {
 func (a *API) bffLogout(ctx context.Context, c *app.RequestContext) {
 	sessionID := string(c.Cookie(bff.SessionCookieName))
 	csrf := string(c.GetHeader("X-CSRF-Token"))
-	e := a.BFF.Logout(ctx, sessionID, csrf)
+	result, e := a.BFF.Logout(ctx, sessionID, csrf)
 	if e != nil {
 		a.bffError(c, e)
 		return
 	}
-	// Deliberately no Set-Cookie here. The user may already have started a
-	// new login, and a late logout response clearing drive_bff_tx would make
-	// its callback fail. Deleting the server session is the authoritative
-	// logout; stale cookies are cleared by the next session lookup (401).
-	c.Status(http.StatusNoContent)
+	// Deliberately no Set-Cookie here. Session and CSRF cookies are written only
+	// by a successful /drive/auth/callback; a late logout response therefore
+	// cannot clear a transaction or a session created by another tab. The
+	// server-side row is deleted, so any residual cookie is a dead key.
+	// The URL contains id_token_hint and must never be logged.
+	c.JSON(http.StatusOK, map[string]any{
+		"logged_out": true,
+		"sso_logout": result.SSOLogout,
+		"logout_url": result.URL,
+		"state":      result.State,
+	})
 }
 
 func (a *API) bffSession(ctx context.Context, c *app.RequestContext) {
 	info, e := a.BFF.Session(ctx, string(c.Cookie(bff.SessionCookieName)))
 	if e != nil {
-		if errors.Is(e, bff.ErrUnauthenticated) {
-			a.clearBFFSessionCookies(c)
-		}
+		// No cookie mutation: a late 401 must not clear a session established by
+		// another tab. Only the callback writes session/csrf cookies.
 		a.bffError(c, e)
 		return
 	}

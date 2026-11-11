@@ -1,7 +1,7 @@
 import { App as AntApp } from 'antd';
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { AuthProvider, beginBFFLogin, BFF_LOGIN_PATH, useAuth } from '../features/auth/auth';
+import { AuthProvider, beginBFFLogin, BFF_LOGIN_PATH, logoutNavigation, useAuth } from '../features/auth/auth';
 import { LogoutButton } from '../features/auth/LogoutButton';
 
 const me = { id: 'user-1', display_name: 'User', scopes: ['drive.read'], quota: { used_bytes: 0, reserved_bytes: 0, limit_bytes: 1 } };
@@ -23,7 +23,13 @@ function Probe() {
 }
 
 describe('Logto BFF auth provider', () => {
-  afterEach(() => { document.cookie = 'drive_bff_csrf=; Max-Age=0; path=/'; });
+  afterEach(() => {
+    document.cookie = 'drive_bff_csrf=; Max-Age=0; path=/';
+    sessionStorage.clear();
+    localStorage.clear();
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
 
   it('boots from the BFF session, calls /v1/me through the proxy, and stores no tokens', async () => {
     sessionStorage.clear();
@@ -47,34 +53,52 @@ describe('Logto BFF auth provider', () => {
     expect(localStorage.length).toBe(0);
   });
 
-  it('logs out with the CSRF cookie and clears local auth state', async () => {
+  it('waits for the server logout, then navigates to the SSO logout URL', async () => {
     const calls: { url: string; init?: RequestInit }[] = [];
     vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
       calls.push({ url, init });
       if (url === '/drive/bff/session') return json({ issuer: 'https://idp.test/oidc', subject: 'user-1' });
       if (url === '/drive/bff/v1/me') return json(me);
-      if (url === '/drive/auth/logout') return new Response(null, { status: 204 });
+      if (url === '/drive/auth/logout') return json({ logged_out: true, sso_logout: true, logout_url: 'https://idp.test/oidc/session/end?client_id=web-app&state=s-1', state: 's-1' });
       throw new Error('unexpected ' + url);
     }));
+    const assign = vi.spyOn(logoutNavigation, 'assign').mockImplementation(() => {});
+    sessionStorage.clear();
     document.cookie = 'drive_bff_csrf=csrf-proof; path=/';
     render(<AntApp><AuthProvider mode="logto"><Probe /></AuthProvider></AntApp>);
     await waitFor(() => expect(screen.getByTestId('state')).toHaveTextContent('user'));
-    const logoutButton = screen.getByRole('button', { name: '退出登录' });
-    expect(logoutButton).toBeVisible();
-    expect(logoutButton).toHaveTextContent('退出登录');
-    fireEvent.click(logoutButton);
-    await waitFor(() => expect(calls.some(call => call.url === '/drive/auth/logout')).toBe(true));
+    fireEvent.click(screen.getByRole('button', { name: '退出登录' }));
+    await waitFor(() => expect(assign).toHaveBeenCalledWith('https://idp.test/oidc/session/end?client_id=web-app&state=s-1'));
     const logout = calls.find(call => call.url === '/drive/auth/logout')!;
     const headers = new Headers(logout.init?.headers);
     expect(logout.init?.method).toBe('POST');
     expect(logout.init?.credentials).toBe('same-origin');
     expect(headers.get('X-CSRF-Token')).toBe('csrf-proof');
     expect(headers.get('Authorization')).toBeNull();
-    await waitFor(() => expect(screen.getByTestId('state')).toHaveTextContent('anon'));
+    expect(screen.getByTestId('state')).toHaveTextContent('anon');
+    expect(sessionStorage.getItem('drive_bff_logout_state')).toBe('s-1');
+    expect(Array.from({ length: localStorage.length }, (_, i) => localStorage.key(i) ?? '').join()).not.toMatch(/access|refresh|id_token/i);
   });
 
-  it('surfaces a failed logout instead of returning silently', async () => {
+  it('treats a logout 401 as already logged out without navigating', async () => {
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === '/drive/bff/session') return json({ issuer: 'https://idp.test/oidc', subject: 'user-1' });
+      if (url === '/drive/bff/v1/me') return json(me);
+      if (url === '/drive/auth/logout') return json({ error: { code: 'UNAUTHENTICATED' } }, 401);
+      throw new Error('unexpected ' + url);
+    }));
+    const assign = vi.spyOn(logoutNavigation, 'assign').mockImplementation(() => {});
+    render(<AntApp><AuthProvider mode="logto"><Probe /></AuthProvider></AntApp>);
+    await waitFor(() => expect(screen.getByTestId('state')).toHaveTextContent('user'));
+    fireEvent.click(screen.getByRole('button', { name: '退出登录' }));
+    await waitFor(() => expect(screen.getByTestId('state')).toHaveTextContent('anon'));
+    expect(screen.getByTestId('error')).toBeEmptyDOMElement();
+    expect(assign).not.toHaveBeenCalled();
+  });
+
+  it('keeps the login state and surfaces a retryable error when logout fails', async () => {
     vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
       const url = String(input);
       if (url === '/drive/bff/session') return json({ issuer: 'https://idp.test/oidc', subject: 'user-1' });
@@ -85,8 +109,96 @@ describe('Logto BFF auth provider', () => {
     render(<AntApp><AuthProvider mode="logto"><Probe /></AuthProvider></AntApp>);
     await waitFor(() => expect(screen.getByTestId('state')).toHaveTextContent('user'));
     fireEvent.click(screen.getByRole('button', { name: '退出登录' }));
+    await waitFor(() => expect(screen.getByTestId('error')).toHaveTextContent('退出失败，请重试。'));
+    expect(screen.getByTestId('state')).toHaveTextContent('user');
+    expect(screen.getByTestId('me')).toHaveTextContent('user-1');
+  });
+
+  it('keeps the login state when the logout request cannot be sent', async () => {
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === '/drive/bff/session') return json({ issuer: 'https://idp.test/oidc', subject: 'user-1' });
+      if (url === '/drive/bff/v1/me') return json(me);
+      if (url === '/drive/auth/logout') throw new Error('network down');
+      throw new Error('unexpected ' + url);
+    }));
+    render(<AntApp><AuthProvider mode="logto"><Probe /></AuthProvider></AntApp>);
+    await waitFor(() => expect(screen.getByTestId('state')).toHaveTextContent('user'));
+    fireEvent.click(screen.getByRole('button', { name: '退出登录' }));
+    await waitFor(() => expect(screen.getByTestId('error')).toHaveTextContent('退出失败，请重试。'));
+    expect(screen.getByTestId('state')).toHaveTextContent('user');
+  });
+
+  it('reports a local-only logout instead of navigating without a server URL', async () => {
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === '/drive/bff/session') return json({ issuer: 'https://idp.test/oidc', subject: 'user-1' });
+      if (url === '/drive/bff/v1/me') return json(me);
+      if (url === '/drive/auth/logout') return json({ logged_out: true, sso_logout: false, logout_url: '', state: '' });
+      throw new Error('unexpected ' + url);
+    }));
+    const assign = vi.spyOn(logoutNavigation, 'assign').mockImplementation(() => {});
+    render(<AntApp><AuthProvider mode="logto"><Probe /></AuthProvider></AntApp>);
+    await waitFor(() => expect(screen.getByTestId('state')).toHaveTextContent('user'));
+    fireEvent.click(screen.getByRole('button', { name: '退出登录' }));
     await waitFor(() => expect(screen.getByTestId('state')).toHaveTextContent('anon'));
-    expect(screen.getByTestId('error')).toHaveTextContent('退出请求未完成，请重新加载页面。');
+    expect(screen.getByTestId('error')).toHaveTextContent('已退出本站，但身份服务未确认退出。');
+    expect(assign).not.toHaveBeenCalled();
+  });
+
+  it('refuses a logout URL that is not on the identity issuer origin', async () => {
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === '/drive/bff/session') return json({ issuer: 'https://idp.test/oidc', subject: 'user-1' });
+      if (url === '/drive/bff/v1/me') return json(me);
+      if (url === '/drive/auth/logout') return json({ logged_out: true, sso_logout: true, logout_url: 'https://evil.test/oidc/session/end?state=s-1', state: 's-1' });
+      throw new Error('unexpected ' + url);
+    }));
+    const assign = vi.spyOn(logoutNavigation, 'assign').mockImplementation(() => {});
+    render(<AntApp><AuthProvider mode="logto"><Probe /></AuthProvider></AntApp>);
+    await waitFor(() => expect(screen.getByTestId('state')).toHaveTextContent('user'));
+    fireEvent.click(screen.getByRole('button', { name: '退出登录' }));
+    await waitFor(() => expect(screen.getByTestId('state')).toHaveTextContent('anon'));
+    expect(assign).not.toHaveBeenCalled();
+    expect(screen.getByTestId('error')).toHaveTextContent('已退出本站，但身份服务未确认退出。');
+  });
+
+  it('switches to the login page when another tab broadcasts a logout', async () => {
+    class FakeBroadcastChannel {
+      static instances: FakeBroadcastChannel[] = [];
+      onmessage: ((event: { data: unknown }) => void) | null = null;
+      readonly sent: unknown[] = [];
+      constructor(readonly name: string) { FakeBroadcastChannel.instances.push(this); }
+      postMessage(value: unknown) { this.sent.push(value); }
+      close() {}
+    }
+    vi.stubGlobal('BroadcastChannel', FakeBroadcastChannel);
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === '/drive/bff/session') return json({ issuer: 'https://idp.test/oidc', subject: 'user-1' });
+      if (url === '/drive/bff/v1/me') return json(me);
+      throw new Error('unexpected ' + url);
+    }));
+    render(<AntApp><AuthProvider mode="logto"><Probe /></AuthProvider></AntApp>);
+    await waitFor(() => expect(screen.getByTestId('state')).toHaveTextContent('user'));
+    const channel = FakeBroadcastChannel.instances[0];
+    expect(channel.name).toBe('drive-auth');
+    await act(async () => { channel.onmessage?.({ data: { type: 'logged-out' } }); });
+    expect(screen.getByTestId('state')).toHaveTextContent('anon');
+    expect(screen.getByTestId('error')).toHaveTextContent('已在另一个标签页退出登录。');
+  });
+
+  it('shows the login page without starting an SSO login when an API call returns 401', async () => {
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === '/drive/bff/session') return json({ issuer: 'https://idp.test/oidc', subject: 'user-1' });
+      if (url === '/drive/bff/v1/me') return json({ error: { code: 'UNAUTHENTICATED' } }, 401);
+      throw new Error('unexpected ' + url);
+    }));
+    const assign = vi.spyOn(logoutNavigation, 'assign').mockImplementation(() => {});
+    render(<AntApp><AuthProvider mode="logto"><Probe /></AuthProvider></AntApp>);
+    await waitFor(() => expect(screen.getByTestId('state')).toHaveTextContent('anon'));
+    expect(assign).not.toHaveBeenCalled();
   });
 
   it('redirects login through the BFF path without touching token storage', () => {

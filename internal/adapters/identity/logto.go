@@ -599,11 +599,11 @@ func (l *Logto) Revoke(ctx context.Context, token string) error {
 	return nil
 }
 
-// EndSessionURL returns the provider logout URL when Logto exposes one. The
-// BFF logout endpoint is a POST and only uses this as best-effort support for
-// a future browser redirect.
-func (l *Logto) EndSessionURL(idTokenHint, postLogoutRedirectURI, state string) (string, error) {
-	ep, e := l.discover(context.Background())
+// EndSessionURL returns the provider logout URL when Logto exposes one. It is
+// used only to hand the browser a navigation target; the BFF never calls the
+// endpoint itself.
+func (l *Logto) EndSessionURL(ctx context.Context, idTokenHint, postLogoutRedirectURI, state string) (string, error) {
+	ep, e := l.discover(ctx)
 	if e != nil {
 		return "", e
 	}

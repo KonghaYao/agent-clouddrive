@@ -17,7 +17,28 @@ interface AuthValue {
 const Context = createContext<AuthValue>(null!);
 export const AUTH_MODE: AuthMode = import.meta.env.VITE_AUTH_MODE === 'logto' ? 'logto' : 'keycloak';
 export const BFF_LOGIN_PATH = '/drive/auth/login';
+export const AUTH_CHANNEL_NAME = 'drive-auth';
+export const LOGOUT_STATE_KEY = 'drive_bff_logout_state';
 export function beginBFFLogin(assign: (url: string) => void = url => window.location.assign(url)): void { assign(BFF_LOGIN_PATH); }
+/** Indirection so tests can observe the RP-initiated logout navigation. */
+export const logoutNavigation = { assign: (url: string) => window.location.assign(url) };
+/**
+ * Only navigate to a logout URL that belongs to the configured identity
+ * issuer. The server-built URL carries id_token_hint, so an unexpected origin
+ * would leak it to a third party.
+ */
+export function safeLogoutURL(raw: unknown, issuer: string): string {
+  if (typeof raw !== 'string' || raw.length === 0 || raw.length > 8192) return '';
+  try {
+    const target = new URL(raw);
+    const provider = new URL(issuer);
+    const protocol = provider.protocol === 'http:' ? 'http:' : 'https:';
+    if (target.protocol !== protocol || target.origin !== provider.origin || target.username || target.password) return '';
+    return target.href;
+  } catch {
+    return '';
+  }
+}
 async function getConfig(): Promise<RuntimeConfig> {
   const defaults = { oidc_issuer: import.meta.env.VITE_OIDC_ISSUER ?? '', oidc_client_id: import.meta.env.VITE_OIDC_CLIENT_ID ?? 'clouddrive-web', oidc_audience: import.meta.env.VITE_OIDC_AUDIENCE ?? 'clouddrive-api' };
   try {
@@ -195,10 +216,34 @@ function LogtoAuthProvider({ children }: { children: ReactNode }) {
   const [error, setError] = useState('');
   const [configured, setConfigured] = useState(false);
   const loggedOut = useRef(false);
+  const issuer = useRef('');
+  const channel = useRef<BroadcastChannel | null>(null);
   const api = useState(() => new API({
     mode: 'logto',
-    onUnauthorized: () => { if (!loggedOut.current) window.location.assign('/drive/auth/login'); },
+    // A 401 means the server session is gone. Show the login page; never start
+    // an SSO login automatically, otherwise a just-logged-out tab could
+    // silently sign itself back in.
+    onUnauthorized: () => {
+      if (loggedOut.current) return;
+      loggedOut.current = true;
+      setMe(null); setUser(null); setLoading(false);
+      setError('会话已失效，请重新登录。');
+    },
   }))[0];
+  useEffect(() => {
+    if (typeof BroadcastChannel === 'undefined') return;
+    let instance: BroadcastChannel;
+    try { instance = new BroadcastChannel(AUTH_CHANNEL_NAME); } catch { return; }
+    channel.current = instance;
+    instance.onmessage = event => {
+      const message = event.data as { type?: string } | null;
+      if (message?.type !== 'logged-out' || loggedOut.current) return;
+      loggedOut.current = true;
+      setMe(null); setUser(null); setLoading(false);
+      setError('已在另一个标签页退出登录。');
+    };
+    return () => { channel.current = null; instance.close(); };
+  }, []);
   useEffect(() => {
     let cancelled = false;
     void (async () => {
@@ -209,6 +254,7 @@ function LogtoAuthProvider({ children }: { children: ReactNode }) {
         const session = await response.json() as { issuer?: unknown; subject?: unknown };
         if (typeof session.issuer !== 'string' || typeof session.subject !== 'string' || !session.issuer || !session.subject) throw new Error('invalid session');
         if (cancelled) return;
+        issuer.current = session.issuer;
         setUser({ profile: { iss: session.issuer, sub: session.subject } });
         const value = await api.get<Me>('/v1/me');
         if (!cancelled) { setMe(value); setError(''); }
@@ -223,6 +269,21 @@ function LogtoAuthProvider({ children }: { children: ReactNode }) {
     if (!user) return;
     setMe(await api.get<Me>('/v1/me'));
   };
+  /** Clear local auth state only after the server confirmed the logout. */
+  const finishLocalLogout = (logoutURL: string, state: string, warnWithoutSSO = true) => {
+    setMe(null); setUser(null); setLoading(false); api.csrfToken = '';
+    try { channel.current?.postMessage({ type: 'logged-out' }); } catch { /* broadcast is best effort */ }
+    const target = safeLogoutURL(logoutURL, issuer.current);
+    if (!target) {
+      // The local session is gone; the identity provider did not confirm a
+      // single sign-on logout. Say so instead of pretending a full logout.
+      if (warnWithoutSSO) setError('已退出本站，但身份服务未确认退出。');
+      return;
+    }
+    if (state) { try { sessionStorage.setItem(LOGOUT_STATE_KEY, state); } catch { /* storage is optional */ } }
+    setError('');
+    logoutNavigation.assign(target);
+  };
   const value: AuthValue = { user, me, api, loading, recovering: false, error, configured, authMode: 'logto', refreshMe,
     login: async () => {
       loggedOut.current = false;
@@ -230,16 +291,34 @@ function LogtoAuthProvider({ children }: { children: ReactNode }) {
       beginBFFLogin();
     },
     logout: async () => {
+      // Stop late 401 handling while the request is in flight, but keep the
+      // visible user state until the server confirms the deletion.
       loggedOut.current = true;
-      setMe(null); setUser(null); setLoading(false); setError('');
+      setError('');
       const csrf = readCookie('drive_bff_csrf');
+      let response: Response;
       try {
-        const response = await fetch('/drive/auth/logout', {
+        response = await fetch('/drive/auth/logout', {
           method: 'POST', credentials: 'same-origin', cache: 'no-store',
           headers: csrf ? { 'X-CSRF-Token': csrf } : {},
         });
-        if (!response.ok && response.status !== 401) setError('退出请求未完成，请重新加载页面。');
-      } catch { setError('退出请求未完成，请重新加载页面。'); }
+      } catch {
+        loggedOut.current = false;
+        setError('退出失败，请重试。');
+        throw new Error('logout failed');
+      }
+      // The server already has no session for this browser: treat it as done.
+      if (response.status === 401) { finishLocalLogout('', '', false); return; }
+      if (!response.ok) {
+        loggedOut.current = false;
+        setError('退出失败，请重试。');
+        throw new Error('logout failed');
+      }
+      let payload: { logout_url?: unknown; state?: unknown } = {};
+      if (response.status !== 204) {
+        try { payload = await response.json() as typeof payload; } catch { payload = {}; }
+      }
+      finishLocalLogout(typeof payload.logout_url === 'string' ? payload.logout_url : '', typeof payload.state === 'string' ? payload.state : '');
     },
   };
   return <Context.Provider value={value}>{children}</Context.Provider>;

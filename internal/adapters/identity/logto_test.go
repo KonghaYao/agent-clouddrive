@@ -319,9 +319,23 @@ func TestLogtoRevokeAndEndSession(t *testing.T) {
 	if f.revokeCalls.Load() != 1 {
 		t.Fatalf("revoke calls=%d", f.revokeCalls.Load())
 	}
-	end, e := l.EndSessionURL("id-token", "https://drive.test/drive/", "state")
+	end, e := l.EndSessionURL(context.Background(), "id-token", "https://drive.test/drive/", "state")
 	if e != nil || !strings.HasPrefix(end, f.server.URL+"/oidc/session/end?") {
 		t.Fatalf("end session URL wrong: %q %v", end, e)
+	}
+	parsed, e := url.Parse(end)
+	if e != nil {
+		t.Fatal(e)
+	}
+	query := parsed.Query()
+	if query.Get("client_id") != "web-app" || query.Get("id_token_hint") != "id-token" ||
+		query.Get("post_logout_redirect_uri") != "https://drive.test/drive/" || query.Get("state") != "state" {
+		t.Fatalf("end session parameters wrong: %v", query)
+	}
+	// client_id-only is the documented fallback for old or expired sessions.
+	fallback, e := l.EndSessionURL(context.Background(), "", "https://drive.test/drive/", "state-2")
+	if e != nil || !strings.HasPrefix(fallback, f.server.URL+"/oidc/session/end?") || strings.Contains(fallback, "id_token_hint") {
+		t.Fatalf("client_id-only end session URL wrong: %q %v", fallback, e)
 	}
 }
 

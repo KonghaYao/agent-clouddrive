@@ -33,6 +33,12 @@ type bffTestProvider struct {
 	exchange     ports.TokenSet
 	refreshed    []string
 	refreshCalls int
+
+	endSessionURL   string
+	endSessionErr   error
+	endSessionCalls int
+	endSessionHint  string
+	endSessionState string
 }
 
 func (p *bffTestProvider) AuthorizationURL(_ context.Context, state, nonce, _ string, _ string) (string, error) {
@@ -62,6 +68,11 @@ func (p *bffTestProvider) Refresh(_ context.Context, token, organizationID strin
 func (p *bffTestProvider) Revoke(_ context.Context, token string) error {
 	p.revoked = append(p.revoked, token)
 	return nil
+}
+func (p *bffTestProvider) EndSessionURL(_ context.Context, idTokenHint, postLogoutRedirectURI, state string) (string, error) {
+	p.endSessionCalls++
+	p.endSessionHint, p.endSessionState = idTokenHint, state
+	return p.endSessionURL, p.endSessionErr
 }
 
 type bffTestStore struct {
@@ -114,6 +125,9 @@ func bffTestAPI(t *testing.T, store *bffTestStore, provider *bffTestProvider, up
 	}
 	provider.authURL = "https://idp.test/auth"
 	provider.subject = ports.Subject{Issuer: "https://idp.test/oidc", Subject: "user-1"}
+	if provider.endSessionURL == "" && provider.endSessionErr == nil {
+		provider.endSessionURL = "https://idp.test/oidc/session/end?client_id=web-app"
+	}
 	if provider.refresh.AccessToken == "" {
 		provider.refresh = ports.TokenSet{AccessToken: "refreshed", TokenType: "Bearer", ExpiresAt: time.Now().Add(10 * time.Minute)}
 	}
@@ -220,8 +234,19 @@ func TestBFFLoginCallbackSessionAndLogoutHTTP(t *testing.T) {
 
 	logout := ut.PerformRequest(engine, "POST", "/drive/auth/logout", nil,
 		ut.Header{Key: "Cookie", Value: sessionCookie}, ut.Header{Key: "X-CSRF-Token", Value: csrf})
-	if logout.Code != 204 {
+	if logout.Code != 200 {
 		t.Fatalf("logout status=%d body=%s", logout.Code, logout.Body.String())
+	}
+	var logoutBody map[string]any
+	if e := json.Unmarshal(logout.Body.Bytes(), &logoutBody); e != nil {
+		t.Fatalf("logout body=%s err=%v", logout.Body.String(), e)
+	}
+	if logoutBody["logged_out"] != true || logoutBody["sso_logout"] != true ||
+		logoutBody["logout_url"] != provider.endSessionURL || logoutBody["state"] != provider.endSessionState || provider.endSessionState == "" {
+		t.Fatalf("logout body wrong: %s", logout.Body.String())
+	}
+	if provider.endSessionHint != "id-token" {
+		t.Fatalf("logout did not offer the stored ID token as hint: %q", provider.endSessionHint)
 	}
 	if len(store.sessions) != 0 || len(provider.revoked) != 1 || provider.revoked[0] != "refresh-secret" {
 		t.Fatalf("logout did not revoke/delete: sessions=%d revoked=%#v", len(store.sessions), provider.revoked)
@@ -237,14 +262,53 @@ func TestBFFLoginCallbackSessionAndLogoutHTTP(t *testing.T) {
 	if after.Code != 401 {
 		t.Fatalf("session remained after logout: %d", after.Code)
 	}
-	afterCookies := responseCookies(t, after.Result())
-	for _, name := range []string{bff.SessionCookieName, bff.CSRFCookieName} {
-		if cleared, ok := afterCookies[name]; !ok || !strings.Contains(strings.ToLower(cleared), "max-age=0") {
-			t.Fatalf("session 401 did not clear %s: %q", name, cleared)
-		}
+	// Session and CSRF cookies are written only by a successful callback. A
+	// late 401 must not clear a session created by another tab.
+	if afterCookies := responseCookies(t, after.Result()); len(afterCookies) != 0 {
+		t.Fatalf("session 401 must not mutate cookies: %#v", afterCookies)
 	}
-	if _, ok := afterCookies[bff.TransactionCookieName]; ok {
-		t.Fatal("session 401 must not clear a login transaction cookie")
+}
+
+func TestBFFLogoutDegradesWithoutEndSessionEndpoint(t *testing.T) {
+	store, provider := newBFFTestStore(), &bffTestProvider{endSessionErr: ports.ErrUnavailable}
+	api := bffTestAPI(t, store, provider)
+	engine := api.Server().Engine
+	session, csrf := bffLoginCookies(t, engine, provider)
+	logout := ut.PerformRequest(engine, "POST", "/drive/auth/logout", nil,
+		ut.Header{Key: "Cookie", Value: session}, ut.Header{Key: "X-CSRF-Token", Value: csrf})
+	if logout.Code != 200 {
+		t.Fatalf("logout status=%d body=%s", logout.Code, logout.Body.String())
+	}
+	var body map[string]any
+	if e := json.Unmarshal(logout.Body.Bytes(), &body); e != nil {
+		t.Fatal(e)
+	}
+	if body["logged_out"] != true || body["sso_logout"] != false || body["logout_url"] != "" {
+		t.Fatalf("degraded logout body wrong: %s", logout.Body.String())
+	}
+	if len(store.sessions) != 0 {
+		t.Fatal("degraded logout did not delete the local session")
+	}
+	if cookies := responseCookies(t, logout.Result()); len(cookies) != 0 {
+		t.Fatalf("degraded logout mutated cookies: %#v", cookies)
+	}
+}
+
+func TestBFFLogoutRejectsCSRFWithoutSideEffects(t *testing.T) {
+	store, provider := newBFFTestStore(), &bffTestProvider{}
+	api := bffTestAPI(t, store, provider)
+	engine := api.Server().Engine
+	session, _ := bffLoginCookies(t, engine, provider)
+	logout := ut.PerformRequest(engine, "POST", "/drive/auth/logout", nil,
+		ut.Header{Key: "Cookie", Value: session}, ut.Header{Key: "X-CSRF-Token", Value: "wrong"})
+	if logout.Code != 403 {
+		t.Fatalf("wrong CSRF status=%d body=%s", logout.Code, logout.Body.String())
+	}
+	if len(store.sessions) != 1 || provider.endSessionCalls != 0 || len(provider.revoked) != 0 {
+		t.Fatalf("rejected logout had side effects: sessions=%d sso=%d revoked=%#v", len(store.sessions), provider.endSessionCalls, provider.revoked)
+	}
+	if cookies := responseCookies(t, logout.Result()); len(cookies) != 0 {
+		t.Fatalf("rejected logout mutated cookies: %#v", cookies)
 	}
 }
 
@@ -256,7 +320,7 @@ func TestBFFReloginAfterLogout(t *testing.T) {
 
 	logout := ut.PerformRequest(engine, "POST", "/drive/auth/logout", nil,
 		ut.Header{Key: "Cookie", Value: session}, ut.Header{Key: "X-CSRF-Token", Value: csrf})
-	if logout.Code != 204 {
+	if logout.Code != 200 {
 		t.Fatalf("logout status=%d body=%s", logout.Code, logout.Body.String())
 	}
 	if cookies := responseCookies(t, logout.Result()); len(cookies) != 0 {
@@ -495,6 +559,9 @@ func TestBFFProxyMissingExpiredSessionAndUpstreamFailures(t *testing.T) {
 	if missing.Code != 401 {
 		t.Fatalf("missing session status=%d", missing.Code)
 	}
+	if cookies := responseCookies(t, missing.Result()); len(cookies) != 0 {
+		t.Fatalf("proxy 401 must not mutate cookies: %#v", cookies)
+	}
 	rawExpired := "expired-session"
 	hash := sha256.Sum256([]byte(rawExpired))
 	store.sessions[string(hash[:])] = bff.Session{
@@ -505,6 +572,9 @@ func TestBFFProxyMissingExpiredSessionAndUpstreamFailures(t *testing.T) {
 	expired := ut.PerformRequest(engine, "GET", "/drive/bff/v1/echo", nil, ut.Header{Key: "Cookie", Value: bff.SessionCookieName + "=" + rawExpired})
 	if expired.Code != 401 {
 		t.Fatalf("expired session status=%d", expired.Code)
+	}
+	if cookies := responseCookies(t, expired.Result()); len(cookies) != 0 {
+		t.Fatalf("expired-session 401 must not mutate cookies: %#v", cookies)
 	}
 
 	session, _ := bffLoginCookies(t, engine, provider)
@@ -522,6 +592,9 @@ func TestBFFProxyMissingExpiredSessionAndUpstreamFailures(t *testing.T) {
 	unauthorized := ut.PerformRequest(engine, "GET", "/drive/bff/v1/unauthorized", nil, ut.Header{Key: "Cookie", Value: session})
 	if unauthorized.Code != 401 || len(store.sessions) != 0 {
 		t.Fatalf("upstream 401 did not invalidate session: status=%d sessions=%d", unauthorized.Code, len(store.sessions))
+	}
+	if cookies := responseCookies(t, unauthorized.Result()); len(cookies) != 0 {
+		t.Fatalf("upstream 401 must not mutate cookies: %#v", cookies)
 	}
 }
 

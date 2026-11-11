@@ -1,6 +1,6 @@
 -- name: CreateBFFSession :exec
-INSERT INTO bff_sessions(session_hash,issuer,subject,organization_id,access_token_enc,refresh_token_enc,csrf_hash,expires_at,access_expires_at)
-VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9);
+INSERT INTO bff_sessions(session_hash,issuer,subject,organization_id,access_token_enc,refresh_token_enc,id_token_enc,csrf_hash,expires_at,access_expires_at)
+VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10);
 
 -- name: GetBFFSession :one
 SELECT * FROM bff_sessions WHERE session_hash = $1 AND expires_at > now();
@@ -19,7 +19,7 @@ SELECT * FROM bff_sessions WHERE session_hash = $1 AND expires_at > now() FOR UP
 
 -- name: UpdateBFFSessionTokens :exec
 UPDATE bff_sessions
-SET access_token_enc = $2, refresh_token_enc = $3, access_expires_at = $4, updated_at = now()
+SET access_token_enc = $2, refresh_token_enc = $3, id_token_enc = $4, access_expires_at = $5, updated_at = now()
 WHERE session_hash = $1;
 
 -- name: LockBFFPersonalOrganization :exec

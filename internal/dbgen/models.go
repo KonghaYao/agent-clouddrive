@@ -127,6 +127,7 @@ type BffSession struct {
 	CreatedAt       pgtype.Timestamptz `json:"created_at"`
 	UpdatedAt       pgtype.Timestamptz `json:"updated_at"`
 	OrganizationID  *string            `json:"organization_id"`
+	IDTokenEnc      []byte             `json:"id_token_enc"`
 }
 
 type ConversionHead struct {

@@ -59,16 +59,17 @@ func TestPostgresStoreHashesSessionsAndPrunesExpired(t *testing.T) {
 	session := Session{
 		Hash: hash[:], Issuer: "https://idp.test/oidc", Subject: "user-1",
 		AccessTokenEnc: []byte("encrypted-access"), RefreshTokenEnc: []byte("encrypted-refresh"),
-		CSRFHash: bytes.Repeat([]byte{7}, 32), ExpiresAt: now.Add(time.Hour), AccessExpiresAt: now.Add(5 * time.Minute),
+		IDTokenEnc: []byte("encrypted-id"),
+		CSRFHash:   bytes.Repeat([]byte{7}, 32), ExpiresAt: now.Add(time.Hour), AccessExpiresAt: now.Add(5 * time.Minute),
 	}
 	if e = store.Create(ctx, session); e != nil {
 		t.Fatal(e)
 	}
-	var storedHash, storedAccess []byte
-	if e = pool.QueryRow(ctx, `SELECT session_hash, access_token_enc FROM bff_sessions WHERE session_hash=$1`, hash[:]).Scan(&storedHash, &storedAccess); e != nil {
+	var storedHash, storedAccess, storedIDToken []byte
+	if e = pool.QueryRow(ctx, `SELECT session_hash, access_token_enc, id_token_enc FROM bff_sessions WHERE session_hash=$1`, hash[:]).Scan(&storedHash, &storedAccess, &storedIDToken); e != nil {
 		t.Fatal(e)
 	}
-	if !bytes.Equal(storedHash, hash[:]) || bytes.Equal(storedHash, []byte(rawID)) || !bytes.Equal(storedAccess, []byte("encrypted-access")) {
+	if !bytes.Equal(storedHash, hash[:]) || bytes.Equal(storedHash, []byte(rawID)) || !bytes.Equal(storedAccess, []byte("encrypted-access")) || !bytes.Equal(storedIDToken, []byte("encrypted-id")) {
 		t.Fatal("session ID/token storage is not hashed/encrypted")
 	}
 	loaded, e := store.Get(ctx, hash[:])
@@ -78,6 +79,7 @@ func TestPostgresStoreHashesSessionsAndPrunesExpired(t *testing.T) {
 	updated, e := store.UpdateLocked(ctx, hash[:], func(current Session) (Session, error) {
 		current.AccessTokenEnc = []byte("rotated-access")
 		current.RefreshTokenEnc = []byte("rotated-refresh")
+		current.IDTokenEnc = []byte("rotated-id")
 		current.AccessExpiresAt = now.Add(2 * time.Hour)
 		return current, nil
 	})
@@ -85,7 +87,8 @@ func TestPostgresStoreHashesSessionsAndPrunesExpired(t *testing.T) {
 		t.Fatalf("locked update failed: %+v %v", updated, e)
 	}
 	reloaded, e := store.Get(ctx, hash[:])
-	if e != nil || !bytes.Equal(reloaded.AccessTokenEnc, []byte("rotated-access")) || !bytes.Equal(reloaded.RefreshTokenEnc, []byte("rotated-refresh")) {
+	if e != nil || !bytes.Equal(reloaded.AccessTokenEnc, []byte("rotated-access")) || !bytes.Equal(reloaded.RefreshTokenEnc, []byte("rotated-refresh")) ||
+		!bytes.Equal(reloaded.IDTokenEnc, []byte("rotated-id")) {
 		t.Fatalf("rotated tokens not persisted: %+v %v", reloaded, e)
 	}
 	if e = store.Delete(ctx, hash[:]); e != nil {

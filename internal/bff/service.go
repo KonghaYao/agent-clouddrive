@@ -42,6 +42,9 @@ const (
 	organizationsScope    = "urn:logto:scope:organizations"
 	ownerRoleName         = "drive-owner"
 	proofTTL              = 2 * time.Minute
+	logoutHintMaxBytes    = 4096
+	logoutHintSkew        = 30 * time.Second
+	endSessionTimeout     = 5 * time.Second
 	// InteractiveProofHeader carries a BFF-generated HMAC for operations that
 	// require fresh browser confirmation. It is never accepted from a public
 	// client because only the BFF holds the session key.
@@ -59,6 +62,9 @@ type Provider interface {
 	ValidateIDToken(ctx context.Context, raw, nonce string) (ports.Subject, error)
 	Refresh(ctx context.Context, refreshToken, organizationID string) (ports.TokenSet, error)
 	Revoke(ctx context.Context, token string) error
+	// EndSessionURL builds the RP-initiated logout URL. It returns an empty
+	// string when the provider has no end_session endpoint.
+	EndSessionURL(ctx context.Context, idTokenHint, postLogoutRedirectURI, state string) (string, error)
 }
 
 // OrganizationProvisioner idempotently creates a personal organization and
@@ -89,6 +95,7 @@ type Session struct {
 	OrganizationID  string
 	AccessTokenEnc  []byte
 	RefreshTokenEnc []byte
+	IDTokenEnc      []byte
 	CSRFHash        []byte
 	ExpiresAt       time.Time
 	AccessExpiresAt time.Time
@@ -136,6 +143,14 @@ type SessionInfo struct {
 	Issuer    string    `json:"issuer"`
 	Subject   string    `json:"subject"`
 	ExpiresAt time.Time `json:"expires_at"`
+}
+
+// LogoutResult describes the authoritative local logout plus the optional
+// browser navigation that ends the provider's single sign-on session.
+type LogoutResult struct {
+	URL       string
+	State     string
+	SSOLogout bool
 }
 
 type transaction struct {
@@ -392,6 +407,14 @@ func (s *Service) CompleteLogin(ctx context.Context, txCookie, state, code strin
 			return out, ErrUnavailable
 		}
 	}
+	// The ID token is needed only to build id_token_hint during RP-initiated
+	// logout. It is encrypted with the same key and AAD as the other tokens and
+	// never leaves the service.
+	idTokenEnc, e := s.seal([]byte(tokens.IDToken), s.sessionAAD(sessionHash[:]))
+	if e != nil {
+		s.revokeTokens(ctx, tokens)
+		return out, ErrUnavailable
+	}
 	expiresAt := s.now().Add(s.cfg.SessionTTL).UTC()
 	session := Session{
 		Hash:            sessionHash[:],
@@ -400,6 +423,7 @@ func (s *Service) CompleteLogin(ctx context.Context, txCookie, state, code strin
 		OrganizationID:  organizationID,
 		AccessTokenEnc:  accessEnc,
 		RefreshTokenEnc: refreshEnc,
+		IDTokenEnc:      idTokenEnc,
 		CSRFHash:        csrfHash[:],
 		ExpiresAt:       expiresAt,
 		AccessExpiresAt: tokens.ExpiresAt.UTC(),
@@ -557,8 +581,16 @@ func (s *Service) accessToken(ctx context.Context, hash []byte, session Session)
 				return current, ErrUnavailable
 			}
 		}
+		idTokenEnc := current.IDTokenEnc
+		if tokens.IDToken != "" {
+			idTokenEnc, e = s.seal([]byte(tokens.IDToken), s.sessionAAD(hash))
+			if e != nil {
+				return current, ErrUnavailable
+			}
+		}
 		current.AccessTokenEnc = accessEnc
 		current.RefreshTokenEnc = refreshEnc
+		current.IDTokenEnc = idTokenEnc
 		current.AccessExpiresAt = tokens.ExpiresAt.UTC()
 		return current, nil
 	})
@@ -651,25 +683,32 @@ func (s *Service) VerifyInteractiveProof(method, path, proof string) bool {
 	return hmac.Equal(signature, s.proofMAC(parts[0], method, path))
 }
 
-func (s *Service) Logout(ctx context.Context, sessionID, csrf string) error {
+// Logout is the authoritative local logout. It deletes the server-side
+// session and then, best-effort, builds the RP-initiated logout URL so the
+// browser can end the provider's single sign-on session. A failure to build
+// that URL never blocks the local logout; callers still receive the deleted
+// session and must treat the user as logged out. Errors and logs never include
+// token or URL material.
+func (s *Service) Logout(ctx context.Context, sessionID, csrf string) (LogoutResult, error) {
+	var out LogoutResult
 	if sessionID == "" || csrf == "" {
-		return ErrUnauthenticated
+		return out, ErrUnauthenticated
 	}
 	hash := sha256.Sum256([]byte(sessionID))
 	session, e := s.store.Get(ctx, hash[:])
 	if errors.Is(e, ports.ErrNotFound) {
-		return ErrUnauthenticated
+		return out, ErrUnauthenticated
 	}
 	if e != nil {
-		return ErrUnavailable
+		return out, ErrUnavailable
 	}
 	if !session.ExpiresAt.After(s.now()) {
 		_ = s.store.Delete(ctx, hash[:])
-		return ErrUnauthenticated
+		return out, ErrUnauthenticated
 	}
 	csrfHash := sha256.Sum256([]byte(csrf))
 	if subtle.ConstantTimeCompare(session.CSRFHash, csrfHash[:]) != 1 {
-		return ErrCSRF
+		return out, ErrCSRF
 	}
 	var token string
 	if len(session.RefreshTokenEnc) > 0 {
@@ -685,8 +724,55 @@ func (s *Service) Logout(ctx context.Context, sessionID, csrf string) error {
 	if token != "" {
 		_ = s.provider.Revoke(ctx, token)
 	}
-	if e := s.store.Delete(ctx, hash[:]); e != nil {
-		return ErrUnavailable
+	var idToken string
+	if len(session.IDTokenEnc) > 0 {
+		if plain, e := s.open(session.IDTokenEnc, s.sessionAAD(session.Hash)); e == nil {
+			idToken = string(plain)
+		}
 	}
-	return nil
+	// Deleting the session row is the authoritative logout. If it fails the
+	// caller keeps the login state and reports a retryable error; never build
+	// a single-sign-on redirect for a session that still exists.
+	if e := s.store.Delete(ctx, hash[:]); e != nil {
+		return out, ErrUnavailable
+	}
+	state, e := s.token()
+	if e != nil {
+		return out, nil
+	}
+	endCtx, cancel := context.WithTimeout(ctx, endSessionTimeout)
+	defer cancel()
+	logoutURL, e := s.provider.EndSessionURL(endCtx, logoutHint(idToken, s.now()), s.cfg.PostLogoutRedirectURI, state)
+	if e != nil || logoutURL == "" {
+		return out, nil
+	}
+	return LogoutResult{URL: logoutURL, State: state, SSOLogout: true}, nil
+}
+
+// logoutHint decides whether an ID token is safe to send as id_token_hint.
+// Opaque tokens are passed through for the provider to validate; a token whose
+// expiry is known and within the clock skew is omitted so Logto does not reject
+// the whole end-session request. Oversized hints would bloat the redirect.
+func logoutHint(idToken string, now time.Time) string {
+	if idToken == "" || len(idToken) > logoutHintMaxBytes {
+		return ""
+	}
+	parts := strings.Split(idToken, ".")
+	if len(parts) != 3 {
+		return idToken
+	}
+	payload, e := base64.RawURLEncoding.DecodeString(parts[1])
+	if e != nil {
+		return idToken
+	}
+	var claims struct {
+		Expires int64 `json:"exp"`
+	}
+	if json.Unmarshal(payload, &claims) != nil {
+		return idToken
+	}
+	if claims.Expires != 0 && claims.Expires <= now.Add(logoutHintSkew).Unix() {
+		return ""
+	}
+	return idToken
 }

@@ -29,8 +29,8 @@ func (q *Queries) BindBFFPersonalOrganization(ctx context.Context, arg BindBFFPe
 }
 
 const createBFFSession = `-- name: CreateBFFSession :exec
-INSERT INTO bff_sessions(session_hash,issuer,subject,organization_id,access_token_enc,refresh_token_enc,csrf_hash,expires_at,access_expires_at)
-VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)
+INSERT INTO bff_sessions(session_hash,issuer,subject,organization_id,access_token_enc,refresh_token_enc,id_token_enc,csrf_hash,expires_at,access_expires_at)
+VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
 `
 
 type CreateBFFSessionParams struct {
@@ -40,6 +40,7 @@ type CreateBFFSessionParams struct {
 	OrganizationID  *string            `json:"organization_id"`
 	AccessTokenEnc  []byte             `json:"access_token_enc"`
 	RefreshTokenEnc []byte             `json:"refresh_token_enc"`
+	IDTokenEnc      []byte             `json:"id_token_enc"`
 	CsrfHash        []byte             `json:"csrf_hash"`
 	ExpiresAt       pgtype.Timestamptz `json:"expires_at"`
 	AccessExpiresAt pgtype.Timestamptz `json:"access_expires_at"`
@@ -53,6 +54,7 @@ func (q *Queries) CreateBFFSession(ctx context.Context, arg CreateBFFSessionPara
 		arg.OrganizationID,
 		arg.AccessTokenEnc,
 		arg.RefreshTokenEnc,
+		arg.IDTokenEnc,
 		arg.CsrfHash,
 		arg.ExpiresAt,
 		arg.AccessExpiresAt,
@@ -95,7 +97,7 @@ func (q *Queries) GetBFFPersonalOrganization(ctx context.Context, arg GetBFFPers
 }
 
 const getBFFSession = `-- name: GetBFFSession :one
-SELECT session_hash, issuer, subject, access_token_enc, refresh_token_enc, csrf_hash, expires_at, access_expires_at, created_at, updated_at, organization_id FROM bff_sessions WHERE session_hash = $1 AND expires_at > now()
+SELECT session_hash, issuer, subject, access_token_enc, refresh_token_enc, csrf_hash, expires_at, access_expires_at, created_at, updated_at, organization_id, id_token_enc FROM bff_sessions WHERE session_hash = $1 AND expires_at > now()
 `
 
 func (q *Queries) GetBFFSession(ctx context.Context, sessionHash []byte) (BffSession, error) {
@@ -113,12 +115,13 @@ func (q *Queries) GetBFFSession(ctx context.Context, sessionHash []byte) (BffSes
 		&i.CreatedAt,
 		&i.UpdatedAt,
 		&i.OrganizationID,
+		&i.IDTokenEnc,
 	)
 	return i, err
 }
 
 const getBFFSessionForUpdate = `-- name: GetBFFSessionForUpdate :one
-SELECT session_hash, issuer, subject, access_token_enc, refresh_token_enc, csrf_hash, expires_at, access_expires_at, created_at, updated_at, organization_id FROM bff_sessions WHERE session_hash = $1 AND expires_at > now() FOR UPDATE
+SELECT session_hash, issuer, subject, access_token_enc, refresh_token_enc, csrf_hash, expires_at, access_expires_at, created_at, updated_at, organization_id, id_token_enc FROM bff_sessions WHERE session_hash = $1 AND expires_at > now() FOR UPDATE
 `
 
 func (q *Queries) GetBFFSessionForUpdate(ctx context.Context, sessionHash []byte) (BffSession, error) {
@@ -136,6 +139,7 @@ func (q *Queries) GetBFFSessionForUpdate(ctx context.Context, sessionHash []byte
 		&i.CreatedAt,
 		&i.UpdatedAt,
 		&i.OrganizationID,
+		&i.IDTokenEnc,
 	)
 	return i, err
 }
@@ -165,7 +169,7 @@ func (q *Queries) PruneExpiredBFFSessions(ctx context.Context) error {
 
 const updateBFFSessionTokens = `-- name: UpdateBFFSessionTokens :exec
 UPDATE bff_sessions
-SET access_token_enc = $2, refresh_token_enc = $3, access_expires_at = $4, updated_at = now()
+SET access_token_enc = $2, refresh_token_enc = $3, id_token_enc = $4, access_expires_at = $5, updated_at = now()
 WHERE session_hash = $1
 `
 
@@ -173,6 +177,7 @@ type UpdateBFFSessionTokensParams struct {
 	SessionHash     []byte             `json:"session_hash"`
 	AccessTokenEnc  []byte             `json:"access_token_enc"`
 	RefreshTokenEnc []byte             `json:"refresh_token_enc"`
+	IDTokenEnc      []byte             `json:"id_token_enc"`
 	AccessExpiresAt pgtype.Timestamptz `json:"access_expires_at"`
 }
 
@@ -181,6 +186,7 @@ func (q *Queries) UpdateBFFSessionTokens(ctx context.Context, arg UpdateBFFSessi
 		arg.SessionHash,
 		arg.AccessTokenEnc,
 		arg.RefreshTokenEnc,
+		arg.IDTokenEnc,
 		arg.AccessExpiresAt,
 	)
 	return err
