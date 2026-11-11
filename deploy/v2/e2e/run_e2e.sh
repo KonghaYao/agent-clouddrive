@@ -25,6 +25,7 @@ cleanup() {
   for pid in "${API_PID:-}" "${WORKER_PID:-}" "${WEB_PID:-}"; do
     [ -n "$pid" ] && kill "$pid" 2>/dev/null || true
   done
+  docker rm -f clouddrive-v2-e2e-anydoc clouddrive-v2-e2e-preview >/dev/null 2>&1 || true
 }
 trap cleanup EXIT
 
@@ -68,6 +69,33 @@ VITE_AUTH_MODE=logto npm --prefix web run build
 mkdir -p "$RUNTIME/bin"
 go build -o "$RUNTIME/bin/api" ./cmd/api
 go build -o "$RUNTIME/bin/worker" ./cmd/worker
+
+echo "== converters =="
+# The host API/worker reach these adapters through the loopback URLs exported
+# by env.sh. Compose does not provide converter services in the v2 data plane.
+CONVERTER_IMAGE="${DRIVE_E2E_CONVERTER_IMAGE:-clouddrive-converter:local}"
+if ! docker image inspect "$CONVERTER_IMAGE" >/dev/null 2>&1; then
+  docker build -f converters/Dockerfile --target base -t "$CONVERTER_IMAGE" "$ROOT"
+fi
+start_converter() {
+  local name=$1 port=$2 mode=$3
+  docker rm -f "$name" >/dev/null 2>&1 || true
+  docker run -d --name "$name" \
+    -p "127.0.0.1:$port:8090" \
+    -e ADAPTER_MODE="$mode" \
+    -e ADAPTER_TOKEN="$DRIVE_CONVERTER_TOKEN" \
+    -e PREVIEW_INTERNAL_URL=http://127.0.0.1:8090 \
+    "$CONVERTER_IMAGE" >/dev/null
+}
+start_converter clouddrive-v2-e2e-anydoc 8090 anydoc
+start_converter clouddrive-v2-e2e-preview 8091 preview
+for port in 8090 8091; do
+  for _ in $(seq 1 60); do
+    curl -fsS "http://127.0.0.1:$port/healthz" >/dev/null 2>&1 && break
+    sleep 1
+  done
+  curl -fsS "http://127.0.0.1:$port/healthz" >/dev/null || { echo "converter on $port failed to start"; exit 1; }
+done
 
 echo "== start host services =="
 pkill -f "$RUNTIME/bin/api" 2>/dev/null || true

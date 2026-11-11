@@ -39,6 +39,11 @@ export DRIVE_MCP_PUBLIC_URL=https://drive.localhost/mcp
 export DRIVE_OAUTH_AUDIENCE=agent-clouddrive
 export DRIVE_ALLOWED_ORIGINS=https://drive.localhost
 export DRIVE_CONVERTER_TOKEN=local-preview
+# Host-run e2e uses loopback converter adapters. Compose deployments set
+# service origins explicitly; without these, host processes fall back to the
+# in-container names anydoc:8090/preview:8090, which do not resolve here.
+export DRIVE_ANYDOC_URL="${DRIVE_ANYDOC_URL:-http://127.0.0.1:8090}"
+export DRIVE_PREVIEW_INTERNAL_URL="${DRIVE_PREVIEW_INTERNAL_URL:-http://127.0.0.1:8091}"
 export DRIVE_OCIS_INTERNAL_URL=http://local-original
 export DRIVE_CA_CERT_FILE="$SECRETS/tls_certificate"
 

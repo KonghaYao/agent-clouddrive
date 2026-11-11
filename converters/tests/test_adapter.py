@@ -198,6 +198,58 @@ class FormatTests(unittest.TestCase):
         self.assertEqual(result["errors"][0]["code"], "provider_not_configured")
 
 
+class HTMLFormatTests(unittest.TestCase):
+    def test_static_html_to_markdown(self):
+        page = b"""<!doctype html><html><head><title>ignored</title>
+        <style>.x{color:red}</style><script>var hiddenScript = "never";</script></head>
+        <body><h1>Quarterly report</h1><p>Revenue <strong>grew</strong> by 12%.</p>
+        <table><thead><tr><th>Quarter</th><th>Revenue</th></tr></thead>
+        <tbody><tr><td>Q1</td><td>100</td></tr></tbody></table>
+        <a href="https://example.invalid/report">details</a>
+        <div hidden>hidden attribute</div><div aria-hidden="true">aria hidden</div></body></html>"""
+        result = adapter.execute(request(page, "report.html"))
+        self.assertEqual(result["status"], "ready", result)
+        self.assertEqual(result["engine"]["name"], "static-html-text")
+        self.assertIn("# Quarterly report", result["markdown"])
+        self.assertIn("Revenue **grew** by 12%.", result["markdown"])
+        self.assertIn("| Quarter | Revenue |", result["markdown"])
+        self.assertIn("| Q1 | 100 |", result["markdown"])
+        self.assertIn("[details](https://example.invalid/report)", result["markdown"])
+        self.assertNotIn("never", result["markdown"])
+        self.assertNotIn("color:red", result["markdown"])
+        self.assertNotIn("hidden attribute", result["markdown"])
+        self.assertNotIn("aria hidden", result["markdown"])
+        self.assertIn("html_scripts_not_executed", result["completeness"]["warnings"])
+
+    def test_html_image_is_partial_and_not_fetched(self):
+        page = b'<p>Chart below</p><img src="https://example.invalid/chart.png" alt="revenue">'
+        with mock.patch("urllib.request.urlopen", side_effect=AssertionError("network fetch")):
+            result = adapter.execute(request(page, "chart.html"))
+        self.assertEqual(result["status"], "partial", result)
+        self.assertEqual(result["assets"], [])
+        self.assertIn("revenue", result["markdown"])
+        self.assertEqual(result["completeness"]["missing_description_pages"], [1])
+        self.assertEqual([error["code"] for error in result["errors"]], ["html_image_not_rendered"])
+
+    def test_html_unsafe_link_is_text_only(self):
+        page = b'<a href="javascript:alert(1)">click</a><a href="data:text/html,x">data</a>'
+        result = adapter.execute(request(page, "links.html"))
+        self.assertIn("click", result["markdown"])
+        self.assertNotIn("javascript:", result["markdown"])
+        self.assertNotIn("data:text/html", result["markdown"])
+
+    def test_html_declared_legacy_charset(self):
+        page = '<meta charset="gbk"><p>中文报告</p>'.encode("gbk")
+        result = adapter.execute(request(page, "gbk.html"))
+        self.assertEqual(result["status"], "ready", result)
+        self.assertIn("中文报告", result["markdown"])
+
+    def test_empty_html_is_not_a_fake_success(self):
+        result = adapter.execute(request(b"<html><head><script>var x=1;</script></head><body></body></html>", "empty.html"))
+        self.assertEqual(result["status"], "failed")
+        self.assertEqual(result["errors"][0]["code"], "empty_document")
+
+
 @unittest.skipUnless(importlib.util.find_spec("anydoc"), "real pinned upstream AnyDoc wheel not installed")
 class ActualAnyDocTests(unittest.TestCase):
     def test_csv_upstream(self):

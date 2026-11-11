@@ -45,6 +45,10 @@ export function Details({ api, file: initial, onClose, canConvert, canShare, can
   const [conversionJob, setConversionJob] = useState<{ id: string; state?: string; status?: string } | null>(null), [download, setDownload] = useState('');
   const [preview, setPreview] = useState<{ pages: { url: string; page?: number }[]; version_id?: string } | null>(null);
   const [previewError, setPreviewError] = useState<unknown>();
+  const selectedVersion = versions.find(v => (v.version_id ?? v.id) === selected);
+  const selectedConversion = selected === file.current_version_id ? file.conversion?.status : selectedVersion?.conversion_status;
+  const selectedArtifact = selected === file.current_version_id ? file.search_artifact_set_id : selectedVersion?.artifact_set_id;
+  const canReadMarkdown = !selectedConversion || selectedConversion === 'ready' || selectedConversion === 'partial' || Boolean(selectedArtifact);
   const [feedbackForm] = Form.useForm();
   useEffect(() => {
     const abort = new AbortController(); setError(undefined);
@@ -56,10 +60,10 @@ export function Details({ api, file: initial, onClose, canConvert, canShare, can
   }, [api, initial.id, shared]);
   useEffect(() => {
     const abort = new AbortController(); setMarkdown(null);
-    if (shared || !selected) return;
+    if (shared || !selected || !canReadMarkdown) return;
     void api.get<MarkdownPage>(`/v1/files/${encodeURIComponent(file.id)}/markdown${query({ version_id: selected, artifact_set_id: selected === initialVersion ? initialArtifact : undefined })}`, abort.signal).then(setMarkdown).catch(e => { if (!abort.signal.aborted) setError(e); });
     return () => abort.abort();
-  }, [api, file.id, selected, shared]);
+  }, [api, file.id, selected, shared, canReadMarkdown]);
   async function readMore() {
     if (!markdown?.next_cursor) return;
     setBusy(true);

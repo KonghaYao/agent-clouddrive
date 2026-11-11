@@ -31,6 +31,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import zipfile
+from html.parser import HTMLParser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib.metadata import PackageNotFoundError, version
 
@@ -39,6 +40,16 @@ ANYDOC_VERSION = "0.2.4"
 TEXT_FORMATS = {"txt", "md", "markdown", "log"}
 OFFICE_FORMATS = {"doc", "docx", "docm", "ppt", "pps", "pot", "pptx", "pptm", "ppsx", "ppsm", "xls", "xlsx", "xlsm", "xlsb", "odt", "ods", "odp", "rtf", "epub", "csv"}
 IMAGE_FORMATS = {"png", "jpg", "jpeg", "webp", "bmp", "tif", "tiff", "gif"}
+HTML_FORMATS = {"html", "htm"}
+HTML_SKIP = {"script", "style", "noscript", "template", "head", "title", "iframe", "object",
+             "embed", "svg", "canvas", "video", "audio", "source", "track", "map", "area"}
+HTML_BLOCK = {"p", "div", "section", "article", "header", "footer", "main", "aside", "nav",
+              "blockquote", "pre", "figure", "figcaption", "dl", "dt", "dd", "details",
+              "summary", "address", "hr", "li"}
+HTML_HEADINGS = {f"h{level}": level for level in range(1, 7)}
+HTML_VOID = {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta",
+             "param", "source", "track", "wbr"}
+SAFE_LINK_SCHEMES = {"http", "https", "mailto"}
 ID = re.compile(r"^[A-Za-z0-9_-]{1,100}$")
 MAX_INPUT = int(os.getenv("ADAPTER_MAX_INPUT_BYTES", str(100 * 1024 * 1024)))
 MAX_OUTPUT = int(os.getenv("ADAPTER_MAX_OUTPUT_BYTES", str(64 * 1024 * 1024)))
@@ -1148,6 +1159,241 @@ def convert_anydoc(data, ext, request):
         raise AdapterError(code, "anydoc") from None
 
 
+class HTMLMarkdown(HTMLParser):
+    """Bounded static HTML-to-Markdown text extraction.
+
+    Scripts, styles, embedded frames, SVG/Canvas and hidden subtrees are never
+    interpreted. No URL is fetched; links are only rendered as Markdown when
+    their scheme is safe, and images are reported as missing visual content.
+    """
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.parts = []
+        self.size = 0
+        self.skip = []
+        self.hidden = []
+        self.scripts = 0
+        self.images = 0
+        self.pre = 0
+        self.table = 0
+        self.rows = []
+        self.row = None
+        self.cell = None
+        self.hrefs = []
+
+    def _append(self, text):
+        if not text:
+            return
+        self.size += len(text)
+        if self.size > MAX_OUTPUT:
+            raise AdapterError("resource_limit", "html")
+        self.parts.append(text)
+
+    def _text(self, text):
+        if not text:
+            return
+        if self.cell is not None:
+            self.size += len(text)
+            if self.size > MAX_OUTPUT:
+                raise AdapterError("resource_limit", "html")
+            self.cell.append(text)
+        else:
+            self._append(text)
+
+    def _break(self, count=1):
+        if self.cell is not None:
+            self.cell.append(" ")
+        else:
+            self._append("\n" * count)
+
+    def _flush_table(self):
+        rows = [row for row in self.rows if any(cell.strip() for cell in row)]
+        self.rows = []
+        if not rows:
+            return
+        width = max(len(row) for row in rows)
+        rows = [row + [""] * (width - len(row)) for row in rows]
+        for index, row in enumerate(rows):
+            self._append("| " + " | ".join(row) + " |\n")
+            if index == 0:
+                self._append("| " + " | ".join("---" for _ in range(width)) + " |\n")
+
+    def handle_starttag(self, tag, attrs):
+        attributes = dict(attrs)
+        if self.skip:
+            if tag not in HTML_VOID:
+                self.skip.append(tag)
+            return
+        if self.hidden:
+            if tag not in HTML_VOID:
+                self.hidden.append(tag)
+            return
+        if tag in HTML_SKIP:
+            if tag not in HTML_VOID:
+                self.skip.append(tag)
+            return
+        if "hidden" in attributes or attributes.get("aria-hidden", "").lower() == "true":
+            if tag not in HTML_VOID:
+                self.hidden.append(tag)
+            return
+        if tag in HTML_HEADINGS:
+            self._break(2)
+            self._text("#" * HTML_HEADINGS[tag] + " ")
+        elif tag == "li":
+            self._break(1)
+            self._text("- ")
+        elif tag == "br":
+            self._break(1)
+        elif tag == "pre":
+            self.pre += 1
+            self._break(2)
+        elif tag == "table":
+            self.table += 1
+            self.rows = []
+            self._break(2)
+        elif tag == "tr" and self.table:
+            self.row = []
+        elif tag in ("td", "th") and self.row is not None:
+            self.cell = []
+        elif tag == "a":
+            href = (attributes.get("href") or "").strip()
+            parsed = urllib.parse.urlsplit(href)
+            safe = parsed.scheme.lower() in SAFE_LINK_SCHEMES and not parsed.username and not parsed.password
+            self.hrefs.append(href if safe else "")
+            self._text("[")
+        elif tag == "img":
+            self.images += 1
+            alt = (attributes.get("alt") or "").strip()
+            if alt:
+                self._text(f"[图片：{alt}]")
+        elif tag in ("strong", "b"):
+            self._text("**")
+        elif tag in ("em", "i"):
+            self._text("*")
+        elif tag == "code" and not self.pre:
+            self._text("`")
+        elif tag in HTML_BLOCK and tag not in ("li", "pre"):
+            self._break(2)
+
+    def handle_startendtag(self, tag, attrs):
+        self.handle_starttag(tag, attrs)
+        if tag not in HTML_VOID:
+            self.handle_endtag(tag)
+
+    def handle_endtag(self, tag):
+        if self.skip:
+            if tag in self.skip:
+                while self.skip:
+                    if self.skip.pop() == tag:
+                        break
+            return
+        if self.hidden:
+            if tag in self.hidden:
+                while self.hidden:
+                    if self.hidden.pop() == tag:
+                        break
+            return
+        if tag in HTML_HEADINGS:
+            self._break(2)
+        elif tag == "li":
+            self._break(1)
+        elif tag == "pre":
+            self.pre = max(0, self.pre - 1)
+            self._break(2)
+        elif tag == "table":
+            self._flush_table()
+            self.table = max(0, self.table - 1)
+            self._break(2)
+        elif tag == "tr" and self.row is not None:
+            self.rows.append(self.row)
+            self.row = None
+        elif tag in ("td", "th") and self.cell is not None:
+            text = re.sub(r"\s+", " ", "".join(self.cell)).strip()
+            if self.row is not None:
+                self.row.append(text.replace("|", "\\|"))
+            self.cell = None
+        elif tag == "a":
+            href = self.hrefs.pop() if self.hrefs else ""
+            self._text("]")
+            if href:
+                self._text("(" + href + ")")
+        elif tag in ("strong", "b"):
+            self._text("**")
+        elif tag in ("em", "i"):
+            self._text("*")
+        elif tag == "code" and not self.pre:
+            self._text("`")
+        elif tag in HTML_BLOCK and tag not in ("li", "pre"):
+            self._break(2)
+
+    def handle_data(self, data):
+        if self.skip:
+            if "script" in self.skip:
+                self.scripts += len(data)
+            return
+        if self.hidden:
+            return
+        if self.pre:
+            self._text(data)
+            return
+        cleaned = re.sub(r"[ \t\r\n\f\v]+", " ", data.replace("\u00a0", " "))
+        if cleaned == " ":
+            if self.cell is not None:
+                if self.cell and not self.cell[-1].endswith(" "):
+                    self.cell.append(" ")
+            elif self.parts and not self.parts[-1].endswith((" ", "\n")):
+                self._append(" ")
+            return
+        self._text(cleaned)
+
+    def markdown(self):
+        text = "".join(self.parts).replace("\u00a0", " ")
+        text = re.sub(r"[ \t]+\n", "\n", text)
+        text = re.sub(r"\n{3,}", "\n\n", text)
+        text = re.sub(r" {2,}", " ", text)
+        lines = [line.rstrip() for line in text.splitlines()]
+        body = "\n".join(lines).strip()
+        return body + "\n" if body else ""
+
+
+def convert_html(data, request):
+    if b"\x00" in data:
+        raise AdapterError("malformed", "html")
+    try:
+        text = data.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        head = data[:4096].decode("ascii", "ignore").lower()
+        match = re.search(r"charset\s*=\s*[\"']?([a-z0-9_-]+)", head)
+        encoding = match.group(1) if match else ""
+        if encoding not in ("gbk", "gb2312", "gb18030", "big5"):
+            raise AdapterError("malformed", "html") from None
+        try:
+            text = data.decode(encoding)
+        except UnicodeDecodeError:
+            raise AdapterError("malformed", "html") from None
+    parser = HTMLMarkdown()
+    parser.feed(text)
+    parser.close()
+    markdown = parser.markdown()
+    result = empty_result({"name": "static-html-text", "version": VERSION})
+    result["completeness"]["total_pages"] = 1
+    result["pages"] = [{"page": 1, "block": "d1-b01", "text_status": "ready",
+                        "description_status": "not_required"}]
+    result["completeness"]["warnings"].append("html_static_text_extraction")
+    if parser.scripts:
+        result["completeness"]["warnings"].append("html_scripts_not_executed")
+    if markdown:
+        result["markdown"] = markdown
+    else:
+        add_error(result, "empty_document", "html", 1)
+    if parser.images:
+        result["pages"][0]["description_status"] = "failed"
+        add_error(result, "html_image_not_rendered", "description", 1)
+        result["completeness"]["warnings"].append("html_images_not_rendered")
+    return complete(result)
+
+
 def ocr_local(data, request):
     result = empty_result({"name": "paddleocr", "version": package_version("paddleocr")})
     root = Path(os.getenv("PADDLE_MODELS_DIR", "/models"))
@@ -1271,6 +1517,8 @@ def execute(request, mode=None, reporter=None, attempt=None):
             result["pages"] = [{"page": 1, "block": "d1-b01", "text_status": "ready", "description_status": "not_required"}]
         elif ext in IMAGE_FORMATS:
             result = convert_raster(data, ext, request, reporter=reporter)
+        elif ext in HTML_FORMATS:
+            result = convert_html(data, request)
         elif ext in OFFICE_FORMATS:
             result = convert_anydoc(data, ext, request)
         else:
@@ -1288,7 +1536,7 @@ def execute(request, mode=None, reporter=None, attempt=None):
 
 def capabilities():
     engine = {"name": MODE, "version": VERSION}
-    formats = sorted(TEXT_FORMATS | OFFICE_FORMATS | IMAGE_FORMATS | {"pdf"})
+    formats = sorted(TEXT_FORMATS | OFFICE_FORMATS | IMAGE_FORMATS | HTML_FORMATS | {"pdf"})
     caps = ["document.convert", "pdf.inspect", "pdf.render", "page.report.v2", "pdf.content.visual-scan"]
     if MODE == "paddleocr":
         engine = {"name": "paddleocr", "version": package_version("paddleocr")}

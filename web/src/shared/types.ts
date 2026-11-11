@@ -10,7 +10,7 @@ export const SCOPES: { value: Scope; label: string; description: string }[] = [
 ];
 export interface Completeness { status?: string; total_pages?: number; missing_text_pages?: number[]; missing_description_pages?: number[]; warnings?: string[] }
 export interface Conversion extends Completeness { status: string; error_code?: string; completeness?: Completeness }
-export interface DriveFile { id: string; parent_id: string | null; name: string; path: string; kind: 'file' | 'directory'; metadata_revision: number; current_version_id?: string; size_bytes: number; updated_at: string; conversion?: Conversion; lifecycle?: string; trash_id?: string; deleted_at?: string; original_path?: string }
+export interface DriveFile { id: string; parent_id: string | null; name: string; path: string; kind: 'file' | 'directory'; metadata_revision: number; current_version_id?: string; search_artifact_set_id?: string; size_bytes: number; updated_at: string; conversion?: Conversion; lifecycle?: string; trash_id?: string; deleted_at?: string; original_path?: string }
 export interface Version { id: string; version_id?: string; version_seq: number; created_at: string; size_bytes: number; conversion_status?: string; artifact_set_id?: string }
 export interface Page<T> { items: T[]; next_cursor?: string | null }
 export interface Me { id: string; display_name?: string; scopes: string[]; quota: { used_bytes: number; reserved_bytes: number; limit_bytes: number }; permissions?: { admin?: boolean; audit?: boolean }; csrf_token?: string }
