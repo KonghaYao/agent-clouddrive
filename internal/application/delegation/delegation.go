@@ -60,6 +60,12 @@ func openSecret(key, data, ad []byte) ([]byte, error) {
 	return g.Open(nil, data[:g.NonceSize()], data[g.NonceSize():], ad)
 }
 func (s *Service) Status(ctx context.Context, a core.Actor) (any, error) {
+	// Local and S3 original stores read originals with a service-side
+	// credential, so background conversion never depends on a browser
+	// delegation grant. Only delegated oCIS storage is grant-gated.
+	if s.d.Config.LocalOriginalStore || s.d.Config.S3OriginalStore {
+		return core.Object{"enabled": true}, nil
+	}
 	v, ok := s.d.Identity.(grantVault)
 	if !ok {
 		return core.Object{"enabled": false}, nil

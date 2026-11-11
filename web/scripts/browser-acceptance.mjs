@@ -141,6 +141,9 @@ export async function executeBrowserCases(browser, config, evidence) {
       if (denied.ok()) evidence.unexpected_mutations = [{ kind: 'directory', name: forbiddenName, ...(typeof body.id === 'string' && /^[a-f0-9-]{36}$/.test(body.id) ? { resource_id: body.id } : {}) }];
       check(denied.status() === 403 && (body.error?.code ?? body.code) === 'INSUFFICIENT_SCOPE', 'backend_did_not_enforce_reduced_scope');
     });
+    // Legacy Keycloak/oCIS deployments still require the interactive owner
+    // grant. v2 BFF/Logto with local or S3 originals reports enabled without a
+    // grant and is covered by a separate v2 acceptance path.
     await test('offline_delegation_prerequisite', async () => {
       const status = await checkedJSON(await ownerSession.request('GET', '/v1/delegation/status'));
       check(status.enabled === true, 'owner_offline_delegation_must_be_prepared_interactively');

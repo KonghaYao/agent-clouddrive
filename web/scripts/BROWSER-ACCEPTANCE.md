@@ -11,7 +11,7 @@ From `web`, run `npm run test:browser:setup -- --plan` for the exact staged chec
 1. Prepare an isolated real stack using the project's deployment instructions and pinned dependencies. Use an official Chromium installation with its normal security sandbox. Do not use production or personal accounts.
 2. Provision two distinct dedicated Keycloak fixture users with non-temporary synthetic passwords and no first-login required actions. The driver does not change identity-provider settings or create accounts.
 3. Register the real public client for Authorization Code + PKCE S256 and the exact public `/auth/callback`. Serve the real runtime configuration and compiled application at `TEST_PUBLIC_URL`.
-4. As the owner fixture user, explicitly complete the app's offline background-conversion consent manually. That persistent grant is a prerequisite, not something the test automatically creates. The driver refuses to silently create it. Have working preview/conversion, native storage and delegation services.
+4. For legacy Keycloak/oCIS deployments only, as the owner fixture user, explicitly complete the app's offline background-conversion consent manually. That persistent grant is a prerequisite, not something the test automatically creates. The driver refuses to silently create it. v2 BFF/Logto deployments that keep originals locally or in S3 do not require this consent: background conversion is always enabled and `/v1/delegation/status` reports `enabled: true` without any grant. Have working preview/conversion, native storage and (for Keycloak) delegation services.
 5. Export the settings below. Passwords must be in private files, not command-line flags. Files must have no group/world permissions, e.g. 0600 or 0400. Never disable `NODE_TLS_REJECT_UNAUTHORIZED` or run with `DEBUG`, `PWDEBUG` or `NODE_DEBUG` because those may disclose authentication data.
 
 Required environment:
@@ -48,7 +48,7 @@ All 16 case IDs are exported in `CASE_IDS` and is present in every result, inclu
 - Real independent recipient login: scope picker empty-selection safeguard, `drive.read` only, distinct verified business identity.
 - Actual own-file table and API list.
 - Read-only recipient disabled create/upload controls plus an authenticated backend write attempt requiring `403 INSUFFICIENT_SCOPE`.
-- Existing owner offline delegation prerequisite. This is an authenticated prerequisite check, not proof that granting or refreshing delegation works.
+- Existing owner offline delegation prerequisite (legacy Keycloak/oCIS only). This is an authenticated prerequisite check, not proof that granting or refreshing delegation works. It does not apply to v2 BFF/Logto with local or S3 original storage, where background conversion needs no interactive delegation.
 - Real Uppy file input/upload/finalize, visible committed status, and file listing.
 - Cross-user private metadata/source/history denial using the recipient's real browser-issued session.
 - A synthetically generated text PDF rendered through the real preview service, correct source version and controlled asset paths, and a decoded raster image in the DOM.

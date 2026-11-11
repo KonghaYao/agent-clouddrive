@@ -12,7 +12,7 @@ interface RuntimeConfig { oidc_issuer: string; oidc_client_id: string; oidc_audi
 interface AuthValue {
   user: AuthUser | null; me: Me | null; api: API | null; loading: boolean; recovering: boolean;
   error: string; configured: boolean; authMode: AuthMode;
-  login: (scopes: Scope[]) => Promise<void>; logout: () => Promise<void>; refreshMe: () => Promise<void>; startBackgroundAccess: () => Promise<void>;
+  login: (scopes: Scope[]) => Promise<void>; logout: () => Promise<void>; refreshMe: () => Promise<void>; startBackgroundAccess?: () => Promise<void>;
 }
 const Context = createContext<AuthValue>(null!);
 export const AUTH_MODE: AuthMode = import.meta.env.VITE_AUTH_MODE === 'logto' ? 'logto' : 'keycloak';
@@ -224,7 +224,6 @@ function LogtoAuthProvider({ children }: { children: ReactNode }) {
     setMe(await api.get<Me>('/v1/me'));
   };
   const value: AuthValue = { user, me, api, loading, recovering: false, error, configured, authMode: 'logto', refreshMe,
-    startBackgroundAccess: async () => { throw new Error('当前登录模式尚未启用后台授权。'); },
     login: async () => {
       loggedOut.current = false;
       setError('');
