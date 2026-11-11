@@ -227,14 +227,48 @@ func TestBFFLoginCallbackSessionAndLogoutHTTP(t *testing.T) {
 		t.Fatalf("logout did not revoke/delete: sessions=%d revoked=%#v", len(store.sessions), provider.revoked)
 	}
 	logoutCookies := responseCookies(t, logout.Result())
-	for _, name := range []string{bff.SessionCookieName, bff.CSRFCookieName} {
-		if cleared, ok := logoutCookies[name]; !ok || !strings.Contains(strings.ToLower(cleared), "max-age=0") {
-			t.Fatalf("logout did not clear %s: %q", name, cleared)
-		}
+	if len(logoutCookies) != 0 {
+		// A logout response may arrive after the user has already started a new
+		// login. Any Set-Cookie here (especially drive_bff_tx) could clear the
+		// fresh transaction and break its callback.
+		t.Fatalf("logout must not mutate cookies, got %#v", logoutCookies)
 	}
 	after := ut.PerformRequest(engine, "GET", "/drive/bff/session", nil, ut.Header{Key: "Cookie", Value: sessionCookie})
 	if after.Code != 401 {
 		t.Fatalf("session remained after logout: %d", after.Code)
+	}
+	afterCookies := responseCookies(t, after.Result())
+	for _, name := range []string{bff.SessionCookieName, bff.CSRFCookieName} {
+		if cleared, ok := afterCookies[name]; !ok || !strings.Contains(strings.ToLower(cleared), "max-age=0") {
+			t.Fatalf("session 401 did not clear %s: %q", name, cleared)
+		}
+	}
+	if _, ok := afterCookies[bff.TransactionCookieName]; ok {
+		t.Fatal("session 401 must not clear a login transaction cookie")
+	}
+}
+
+func TestBFFReloginAfterLogout(t *testing.T) {
+	store, provider := newBFFTestStore(), &bffTestProvider{}
+	api := bffTestAPI(t, store, provider)
+	engine := api.Server().Engine
+	session, csrf := bffLoginCookies(t, engine, provider)
+
+	logout := ut.PerformRequest(engine, "POST", "/drive/auth/logout", nil,
+		ut.Header{Key: "Cookie", Value: session}, ut.Header{Key: "X-CSRF-Token", Value: csrf})
+	if logout.Code != 204 {
+		t.Fatalf("logout status=%d body=%s", logout.Code, logout.Body.String())
+	}
+	if cookies := responseCookies(t, logout.Result()); len(cookies) != 0 {
+		t.Fatalf("logout response would race a fresh login: %#v", cookies)
+	}
+
+	// The user can immediately start a new login after logout. Its transaction
+	// cookie must survive, and the callback must establish a new session.
+	freshSession, _ := bffLoginCookies(t, engine, provider)
+	result := ut.PerformRequest(engine, "GET", "/drive/bff/session", nil, ut.Header{Key: "Cookie", Value: freshSession})
+	if result.Code != 200 {
+		t.Fatalf("session after relogin status=%d body=%s", result.Code, result.Body.String())
 	}
 }
 

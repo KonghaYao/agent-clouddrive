@@ -88,7 +88,7 @@ func (p *bffProxy) serve(ctx context.Context, c *app.RequestContext) {
 	token, e := p.api.BFF.Authorize(ctx, sessionID, string(c.GetHeader("X-CSRF-Token")), !safe)
 	if e != nil {
 		if errors.Is(e, bff.ErrUnauthenticated) {
-			p.api.clearBFFCookies(c)
+			p.api.clearBFFSessionCookies(c)
 		}
 		p.api.bffError(c, e)
 		return
@@ -142,7 +142,7 @@ func (p *bffProxy) serve(ctx context.Context, c *app.RequestContext) {
 	if response.StatusCode == http.StatusUnauthorized {
 		response.Body.Close()
 		_ = p.api.BFF.Invalidate(ctx, sessionID)
-		p.api.clearBFFCookies(c)
+		p.api.clearBFFSessionCookies(c)
 		p.api.bffError(c, bff.ErrUnauthenticated)
 		return
 	}
