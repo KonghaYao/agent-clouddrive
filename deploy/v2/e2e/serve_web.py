@@ -10,6 +10,7 @@ import argparse
 import http.server
 import mimetypes
 import os
+import socketserver
 from pathlib import Path
 import posixpath
 import urllib.parse
@@ -67,6 +68,17 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.wfile.write(body)
 
 
+class Server(http.server.ThreadingHTTPServer):
+    # HTTPServer.server_bind calls socket.getfqdn(), which can block for a
+    # minute on macOS when reverse DNS is unavailable. The e2e only needs the
+    # loopback address, so keep the bind path deterministic.
+    def server_bind(self):
+        socketserver.TCPServer.server_bind(self)
+        host, port = self.server_address[:2]
+        self.server_name = host
+        self.server_port = port
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--root", type=Path, default=Path(__file__).resolve().parents[3] / "web" / "dist")
@@ -77,7 +89,7 @@ def main() -> int:
     if not (root / "index.html").is_file():
         raise SystemExit("web/dist is missing; run npm --prefix web run build first")
     Handler.root = root
-    server = http.server.ThreadingHTTPServer((args.bind, args.port), Handler)
+    server = Server((args.bind, args.port), Handler)
     server.serve_forever()
     return 0
 

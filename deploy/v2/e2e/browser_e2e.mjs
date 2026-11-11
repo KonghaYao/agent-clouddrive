@@ -6,7 +6,7 @@
 // are never printed. The protocol steps use the page's own origin and cookies,
 // which exercises the BFF session, CSRF checks, interactive proof, gateway
 // routing, /v2 JWT validation and the worker/indexing pipeline.
-import { readFileSync, existsSync } from 'node:fs';
+import { readFileSync, existsSync, writeFileSync, chmodSync } from 'node:fs';
 import { createRequire } from 'node:module';
 
 const require = createRequire(new URL('../../../web/package.json', import.meta.url));
@@ -15,6 +15,7 @@ const { chromium } = require('playwright-core');
 const BASE = process.env.DRIVE_E2E_BASE_URL || 'https://drive.localhost';
 const CHROME = process.env.DRIVE_E2E_CHROME || '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
 const USER_FILE = process.env.DRIVE_E2E_USER_FILE || '/tmp/drive-e2e/user.json';
+const EVIDENCE_FILE = process.env.DRIVE_E2E_EVIDENCE_FILE || '';
 const TIMEOUT = Number(process.env.DRIVE_E2E_TIMEOUT_MS || 180000);
 const evidence = {};
 const step = name => console.log('E2E_STEP ' + name);
@@ -121,6 +122,11 @@ try {
   });
   if (session.status !== 200 || !session.body?.subject) fail('BFF session endpoint did not return a subject');
   evidence.login.bffSession = { status: session.status, hasSubject: true };
+  const me = await api('GET', '/v1/me');
+  await expectStatus(me, 200, 'me');
+  evidence.login.principalId = me.body?.id;
+  evidence.login.organizationId = me.body?.organization_id;
+  if (!evidence.login.principalId || !evidence.login.organizationId) fail('/v2/me did not expose the organization drive binding');
 
   step('upload');
   // Upload through the browser session: begin -> tus PATCH -> finalize.
@@ -224,6 +230,10 @@ try {
 
   if (pageErrors.length) fail('browser page errors: ' + pageErrors.join(' | '));
   evidence.result = 'PASS';
+  if (EVIDENCE_FILE) {
+    writeFileSync(EVIDENCE_FILE, JSON.stringify({ fileName, fileId: evidence.upload?.fileId, marker, ...evidence }), { mode: 0o600 });
+    chmodSync(EVIDENCE_FILE, 0o600);
+  }
   console.log('E2E_RESULT ' + JSON.stringify(evidence));
 } finally {
   await context.close().catch(() => {});

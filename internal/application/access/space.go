@@ -17,6 +17,42 @@ func (s *Service) spaceByOwner(ctx context.Context, ownerID string) (core.Object
 	return core.One(ctx, s.d.DB, `SELECT to_jsonb(s) FROM spaces s WHERE owner_id=$1`, ownerID)
 }
 
+// organizationSpace resolves the one drive owned by a Logto organization.
+// The native space id is derived deterministically from the local principal so
+// two API instances racing on first access converge on the same mapping. The
+// native backend creates the root lazily on the first mutation.
+func (s *Service) organizationSpace(ctx context.Context, a core.Actor, org string) (core.Object, error) {
+	if a.Principal.ID == "" {
+		return nil, domain.NewError(domain.Unauthenticated, "organization drive principal is missing")
+	}
+	sp, e := core.One(ctx, s.d.DB, `SELECT to_jsonb(s) FROM spaces s WHERE s.organization_id=$1`, org)
+	if e == nil {
+		return sp, nil
+	}
+	if domain.ErrorCode(e) != domain.NotFound {
+		return nil, e
+	}
+	return s.insertOrganizationSpace(ctx, a.Principal.ID, org, s.d.Config.OCISURL, "org-"+a.Principal.ID, "root")
+}
+
+func (s *Service) insertOrganizationSpace(ctx context.Context, ownerID, org, instance, spaceID, rootID string) (core.Object, error) {
+	if org == "" || len(org) > 256 || strings.ContainsAny(org, "\x00\r\n") || instance == "" || spaceID == "" || rootID == "" {
+		return nil, core.Dependency()
+	}
+	sp, e := core.One(ctx, s.d.DB, `INSERT INTO spaces(owner_id,organization_id,native_instance,native_space_id,native_root_resource_id) VALUES($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING RETURNING to_jsonb(spaces)`, ownerID, org, instance, spaceID, rootID)
+	if e == nil {
+		return sp, nil
+	}
+	existing, qe := core.One(ctx, s.d.DB, `SELECT to_jsonb(s) FROM spaces s WHERE s.organization_id=$1`, org)
+	if qe != nil {
+		return nil, e
+	}
+	if core.Str(existing, "owner_id") != ownerID {
+		return nil, domain.NewError(domain.PathConflict, "organization drive is mapped to another principal")
+	}
+	return existing, nil
+}
+
 // insertSpace is idempotent per owner and never overwrites an existing mapping.
 // A native-space unique conflict is reconciled only when this owner already has
 // a durable row; otherwise it is reported as a conflict.

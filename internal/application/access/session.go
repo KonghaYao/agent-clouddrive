@@ -14,7 +14,12 @@ func (s *Service) Me(ctx context.Context, a core.Actor) (core.Object, error) {
 	}
 	var admin bool
 	_ = s.d.DB.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM reviewer_grants WHERE principal_id=$1 AND(can_view_jobs OR can_triage_feedback))`, a.Principal.ID).Scan(&admin)
-	return core.Object{"id": a.Principal.ID, "display_name": a.Subject.Subject, "scopes": a.Subject.Scopes, "quota": q, "permissions": core.Object{"admin": admin}, "actor_type": a.Principal.Type}, nil
+	name := a.Subject.Subject
+	out := core.Object{"id": a.Principal.ID, "display_name": name, "scopes": a.Subject.Scopes, "quota": q, "permissions": core.Object{"admin": admin}, "actor_type": a.Principal.Type}
+	if org := a.Subject.OrganizationID; org != "" {
+		out["organization_id"] = org
+	}
+	return out, nil
 }
 func (s *Service) CreateSession(ctx context.Context, a core.Actor) (core.Object, error) {
 	if a.Principal.Type != domain.ActorUser || a.Subject.ClientID != s.d.Config.WebClientID {

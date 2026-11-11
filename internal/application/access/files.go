@@ -32,6 +32,9 @@ func (s *Service) Owned(ctx context.Context, a core.Actor, fid string, action do
 	return f, nil
 }
 func (s *Service) Space(ctx context.Context, a core.Actor) (core.Object, error) {
+	if org := a.Subject.OrganizationID; org != "" {
+		return s.organizationSpace(ctx, a, org)
+	}
 	sp, e := s.spaceByOwner(ctx, a.Principal.ID)
 	if e == nil {
 		return sp, nil

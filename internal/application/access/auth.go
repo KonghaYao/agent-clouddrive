@@ -46,7 +46,49 @@ func (s *Service) AuthenticateV2(ctx context.Context, bearer string) (core.Actor
 	if !status.Enabled {
 		return a, domain.NewError(domain.AccessDenied, "account disabled")
 	}
-	return s.finishAuthentication(ctx, sub, bearer, false, false, true)
+	return s.finishOrganizationAuthentication(ctx, sub, bearer)
+}
+
+// finishOrganizationAuthentication maps a verified organization token to the
+// local principal of the drive. Every user and Agent token carrying the same
+// organization_id resolves to the same principal, so the organization owns one
+// space and its members share it. The JWT remains the authority for membership:
+// Logto issues it only to organization members and authorized applications.
+func (s *Service) finishOrganizationAuthentication(ctx context.Context, sub ports.Subject, token string) (core.Actor, error) {
+	var a core.Actor
+	org := sub.OrganizationID
+	if org == "" || len(org) > 256 || strings.ContainsAny(org, "\x00\r\n") {
+		return a, domain.NewError(domain.Unauthenticated, "valid organization token required")
+	}
+	var pid, status string
+	e := s.d.DB.QueryRow(ctx, `SELECT id::text,status FROM principals WHERE issuer=$1 AND organization_id=$2`, sub.Issuer, org).Scan(&pid, &status)
+	if errors.Is(e, pgx.ErrNoRows) {
+		// "organization:" keeps the synthetic subject out of the user-subject
+		// namespace used by v1. ON CONFLICT DO NOTHING tolerates the unique
+		// (issuer, organization_id) index when another request wins the race.
+		if _, e = s.d.DB.Exec(ctx, `INSERT INTO principals(issuer,subject,organization_id) VALUES($1,$2,$3) ON CONFLICT DO NOTHING`, sub.Issuer, "organization:"+org, org); e != nil {
+			return a, core.NormalizeError(e)
+		}
+		e = s.d.DB.QueryRow(ctx, `SELECT id::text,status FROM principals WHERE issuer=$1 AND organization_id=$2`, sub.Issuer, org).Scan(&pid, &status)
+	}
+	if e != nil {
+		return a, core.NormalizeError(e)
+	}
+	if status != "active" {
+		return a, domain.NewError(domain.AccessDenied, "drive is disabled")
+	}
+	if _, e = s.d.DB.Exec(ctx, `INSERT INTO quota_accounts(owner_id,limit_bytes) VALUES($1,$2) ON CONFLICT DO NOTHING`, pid, s.d.Config.DefaultQuota); e != nil {
+		return a, e
+	}
+	typ := domain.ActorUser
+	webClient := sub.ClientID == s.d.Config.WebClientID
+	if s.d.Config.BFFClientID != "" && sub.ClientID == s.d.Config.BFFClientID {
+		webClient = true
+	}
+	if !webClient {
+		typ = domain.ActorAgent
+	}
+	return core.Actor{Principal: domain.Principal{ID: pid, Type: typ, Active: true, StatusVerified: true, Scopes: domain.ParseScopes(strings.Join(sub.Scopes, " "))}, Subject: sub, Token: token}, nil
 }
 func (s *Service) authenticate(ctx context.Context, bearer string, agent, readOnly bool) (core.Actor, error) {
 	var a core.Actor
@@ -74,7 +116,7 @@ func (s *Service) authenticate(ctx context.Context, bearer string, agent, readOn
 		s.disableIdentity(ctx, sub, readOnly)
 		return a, domain.NewError(domain.AccessDenied, "account disabled")
 	}
-	return s.finishAuthentication(ctx, sub, bearer, agent, readOnly, false)
+	return s.finishAuthentication(ctx, sub, bearer, agent, readOnly)
 }
 
 // disableIdentity revokes local access after an authoritative identity source
@@ -87,9 +129,10 @@ func (s *Service) disableIdentity(ctx context.Context, sub ports.Subject, readOn
 	_, _ = s.d.DB.Exec(ctx, `UPDATE share_grants SET state='disabled',disabled_reason='account_disabled' WHERE creator_principal_id IN(SELECT id FROM principals WHERE issuer=$1 AND subject=$2) AND state='active'`, sub.Issuer, sub.Subject)
 }
 
-// finishAuthentication runs the identity-independent principal, quota and actor
-// projection shared by OIDC and trusted master-key authentication.
-func (s *Service) finishAuthentication(ctx context.Context, sub ports.Subject, token string, agent, readOnly, v2 bool) (core.Actor, error) {
+// finishAuthentication runs the v1 principal, quota and actor projection
+// shared by OIDC and trusted master-key authentication. Organization tokens
+// use finishOrganizationAuthentication instead.
+func (s *Service) finishAuthentication(ctx context.Context, sub ports.Subject, token string, agent, readOnly bool) (core.Actor, error) {
 	var a core.Actor
 	var pid, local string
 	e := s.d.DB.QueryRow(ctx, `SELECT id::text,status FROM principals WHERE issuer=$1 AND subject=$2`, sub.Issuer, sub.Subject).Scan(&pid, &local)
@@ -121,9 +164,6 @@ func (s *Service) finishAuthentication(ctx context.Context, sub ports.Subject, t
 
 	typ := domain.ActorUser
 	webClient := sub.ClientID == s.d.Config.WebClientID
-	if v2 && s.d.Config.BFFClientID != "" && sub.ClientID == s.d.Config.BFFClientID {
-		webClient = true
-	}
 	if agent || !webClient {
 		typ = domain.ActorAgent
 	}

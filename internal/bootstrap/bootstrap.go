@@ -11,6 +11,7 @@ import (
 	"github.com/agentclouddrive/agent-clouddrive/internal/adapters/identity"
 	"github.com/agentclouddrive/agent-clouddrive/internal/adapters/localoriginal"
 	"github.com/agentclouddrive/agent-clouddrive/internal/adapters/ocis"
+	"github.com/agentclouddrive/agent-clouddrive/internal/adapters/s3original"
 	"github.com/agentclouddrive/agent-clouddrive/internal/adapters/search"
 	"github.com/agentclouddrive/agent-clouddrive/internal/application"
 	"github.com/agentclouddrive/agent-clouddrive/internal/application/core"
@@ -73,7 +74,40 @@ func openWithConfig(ctx context.Context, cfg config.Config) (*application.Servic
 		return nil, nil, e
 	}
 	var original ports.OriginalStore
-	if cfg.LocalOriginalStore {
+	if cfg.S3OriginalStore {
+		ak, er := config.Secret("DRIVE_S3_ORIGINAL_ACCESS_KEY")
+		if er != nil {
+			closeFn()
+			return nil, nil, er
+		}
+		sk, er := config.Secret("DRIVE_S3_ORIGINAL_SECRET_KEY")
+		if er != nil {
+			closeFn()
+			return nil, nil, er
+		}
+		if ak == "" || sk == "" {
+			ak, sk = "", ""
+			if ak, er = config.Secret("DRIVE_S3_ACCESS_KEY"); er != nil {
+				closeFn()
+				return nil, nil, er
+			}
+			if sk, er = config.Secret("DRIVE_S3_SECRET_KEY"); er != nil {
+				closeFn()
+				return nil, nil, er
+			}
+		}
+		if ak == "" || sk == "" {
+			closeFn()
+			return nil, nil, errors.New("S3 original store credentials are required")
+		}
+		original, e = s3original.New(s3original.Config{
+			Endpoint: cfg.S3OriginalEndpoint, Region: cfg.S3OriginalRegion, Bucket: cfg.S3OriginalBucket,
+			Prefix: cfg.S3OriginalPrefix, AccessKey: ak, SecretKey: sk,
+			ForcePathStyle: cfg.S3OriginalForcePathStyle, Instance: cfg.OCISURL,
+			TempDir: cfg.S3OriginalTempDir, MaxUploadChunkBytes: cfg.S3OriginalMaxUploadChunkBytes,
+			Client: client,
+		})
+	} else if cfg.LocalOriginalStore {
 		original, e = localoriginal.New(localoriginal.Config{Root: cfg.LocalOriginalRoot, Instance: cfg.OCISURL, MaxUploadChunkBytes: 100 << 20})
 	} else {
 		original, e = ocis.New(ocis.Config{URL: cfg.OCISURL, Instance: cfg.OCISURL, InstanceAliases: []string{cfg.SpaceProvisionerNativeInstance}, Client: client, MaxUploadChunkBytes: 100 << 20, VerifiedRevisionRead: cfg.AllowUnverifiedOCIS, VerifiedMoveHistory: cfg.AllowUnverifiedOCIS, VerifiedConditionalOverwrite: cfg.AllowUnverifiedOCIS})
@@ -191,7 +225,11 @@ func openWithConfig(ctx context.Context, cfg config.Config) (*application.Servic
 	}
 	svc := &application.Service{DB: pool, Config: cfg, Original: original, Artifacts: artifacts, Identity: identityPort, Search: index, Converter: conv, Preview: preview, Delegation: delegationConfig, MasterKeyStatus: core.NewMasterKeyStatusCache(), SpaceProvisioner: spaceProvisioner}
 	if cfg.AuthProvider == "logto" && cfg.BFFIssuer != "" && cfg.BFFAudience != "" {
-		apiIdentity, er := identity.NewLogtoAPI(identity.LogtoConfig{Issuer: cfg.BFFIssuer, Audience: cfg.BFFAudience, Client: client, LocalCredential: cfg.LocalOriginalStore})
+		// Self-contained original stores (local preview or the private S3/RustFS
+		// store) ignore the delegated credential, but the application still asks
+		// for one before dispatching native writes. Issue a local placeholder in
+		// both cases; an external oCIS store must never receive it.
+		apiIdentity, er := identity.NewLogtoAPI(identity.LogtoConfig{Issuer: cfg.BFFIssuer, Audience: cfg.BFFAudience, Client: client, LocalCredential: cfg.LocalOriginalStore || cfg.S3OriginalStore})
 		if er != nil {
 			closeFn()
 			return nil, nil, er

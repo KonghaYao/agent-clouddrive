@@ -88,13 +88,28 @@ for _ in $(seq 1 60); do
 done
 curl -fsS http://127.0.0.1:8080/healthz >/dev/null || { echo "API failed to start"; tail -20 "$RUNTIME/logs/api.log"; exit 1; }
 
-echo "== dedicated user =="
+echo "== dedicated users =="
 python3 deploy/v2/e2e/create_user.py \
   --credentials-file "$V2_DIR/secrets/logto-app-secrets.json" \
   --output "$RUNTIME/user.json"
+DRIVE_E2E_USER_EMAIL="clouddrive-e2e-b@example.invalid" \
+  python3 deploy/v2/e2e/create_user.py \
+  --credentials-file "$V2_DIR/secrets/logto-app-secrets.json" \
+  --output "$RUNTIME/user_b.json"
+
+echo "== browser e2e (organization A) =="
+DRIVE_E2E_USER_FILE="$RUNTIME/user.json" DRIVE_E2E_BASE_URL="$PUBLIC" \
+  DRIVE_E2E_EVIDENCE_FILE="$RUNTIME/evidence_a.json" \
+  node deploy/v2/e2e/browser_e2e.mjs
 
 echo "== negative checks =="
 DRIVE_E2E_USER_FILE="$RUNTIME/user.json" DRIVE_E2E_BASE_URL="$PUBLIC" python3 deploy/v2/e2e/negative_checks.py
 
-echo "== browser e2e =="
-DRIVE_E2E_USER_FILE="$RUNTIME/user.json" DRIVE_E2E_BASE_URL="$PUBLIC" node deploy/v2/e2e/browser_e2e.mjs
+echo "== browser e2e (organization B) =="
+DRIVE_E2E_USER_FILE="$RUNTIME/user_b.json" DRIVE_E2E_BASE_URL="$PUBLIC" \
+  DRIVE_E2E_EVIDENCE_FILE="$RUNTIME/evidence_b.json" \
+  node deploy/v2/e2e/browser_e2e.mjs
+
+echo "== organization isolation and third-party Agent e2e =="
+DRIVE_E2E_RUNTIME="$RUNTIME" DRIVE_E2E_BASE_URL="$PUBLIC" \
+  python3 deploy/v2/e2e/organization_e2e.py

@@ -119,7 +119,7 @@ func (s *Service) AuthenticateMasterKey(ctx context.Context, in MasterKeyAuth) (
 	sub.Scopes = s.d.Config.MasterKeyScopes
 	// Token stays empty: a master key only proves the caller, never a user's
 	// delegated credential.
-	return s.finishAuthentication(ctx, sub, "", in.Agent, in.ReadOnly, false)
+	return s.finishAuthentication(ctx, sub, "", in.Agent, in.ReadOnly)
 }
 
 func (s *Service) selectMasterKey(requested, presented string) (string, bool) {

@@ -79,6 +79,17 @@ type Config struct {
 	LocalOriginalStore bool
 	LocalOriginalRoot  string
 
+	// S3 original store keeps committed originals in the private RustFS bucket.
+	// Only in-flight upload chunks use the local temp directory.
+	S3OriginalStore               bool
+	S3OriginalEndpoint            string
+	S3OriginalRegion              string
+	S3OriginalBucket              string
+	S3OriginalPrefix              string
+	S3OriginalTempDir             string
+	S3OriginalForcePathStyle      bool
+	S3OriginalMaxUploadChunkBytes int64
+
 	// External write credentials are a separate, independently verified
 	// capability. They are never used for background jobs or inbound auth.
 	ExternalWriteEnabled         bool
@@ -668,7 +679,9 @@ func load(requireBFF bool) (Config, error) {
 	if c.StorageMode == "local" {
 		c.LocalOriginalRoot = env("DRIVE_LOCAL_ORIGINAL_ROOT", "/tmp/clouddrive-originals")
 	}
-	if strings.EqualFold(os.Getenv("DRIVE_ORIGINAL_STORE"), "local") {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("DRIVE_ORIGINAL_STORE"))) {
+	case "", "ocis":
+	case "local":
 		if c.StorageMode != "local" {
 			return c, errors.New("DRIVE_ORIGINAL_STORE=local requires DRIVE_STORAGE_MODE=local")
 		}
@@ -680,6 +693,25 @@ func load(requireBFF bool) (Config, error) {
 			return c, errors.New("DRIVE_ORIGINAL_STORE=local is allowed only for a localhost public URL")
 		}
 		c.LocalOriginalStore = true
+	case "s3":
+		c.S3OriginalStore = true
+		c.S3OriginalEndpoint = env("DRIVE_S3_ORIGINAL_ENDPOINT", os.Getenv("DRIVE_S3_ENDPOINT"))
+		c.S3OriginalRegion = env("DRIVE_S3_ORIGINAL_REGION", env("DRIVE_S3_REGION", "us-east-1"))
+		c.S3OriginalBucket = env("DRIVE_S3_ORIGINAL_BUCKET", env("DRIVE_S3_ARTIFACT_BUCKET", "drive-v2"))
+		c.S3OriginalPrefix = env("DRIVE_S3_ORIGINAL_PREFIX", "originals/")
+		c.S3OriginalTempDir = env("DRIVE_S3_ORIGINAL_TEMP_DIR", "/tmp/clouddrive-originals-upload")
+		c.S3OriginalForcePathStyle = strings.EqualFold(env("DRIVE_S3_ORIGINAL_FORCE_PATH_STYLE", "true"), "true")
+		c.S3OriginalMaxUploadChunkBytes = 100 << 20
+		if c.S3OriginalEndpoint == "" || c.S3OriginalBucket == "" {
+			return c, errors.New("DRIVE_ORIGINAL_STORE=s3 requires DRIVE_S3_ORIGINAL_ENDPOINT and DRIVE_S3_ORIGINAL_BUCKET")
+		}
+		if c.OCISURL == "" {
+			// A stable native-instance label is part of the space identity. The
+			// S3 store never dereferences it, but spaces and revisions do.
+			c.OCISURL = "s3://" + c.S3OriginalBucket
+		}
+	default:
+		return c, errors.New("DRIVE_ORIGINAL_STORE must be ocis, local or s3")
 	}
 	if c.DatabaseURL == "" {
 		return c, errors.New("DRIVE_DATABASE_URL is required")
