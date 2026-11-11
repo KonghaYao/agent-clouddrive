@@ -22,6 +22,8 @@ a, button { -webkit-tap-highlight-color: transparent; }
 .quota small { display: block; font-size: 10px; margin-top: 6px; }
 .topbar { height: 76px; background: #fff; border-bottom: 1px solid #e9edf4; padding: 0 34px; display: flex; align-items: center; justify-content: space-between; line-height: 1.5; font-size: 13px; color: #5e6d85; }
 .topbar-dot { width: 7px; height: 7px; background: #54b698; border-radius: 50%; }
+.scope-badge { flex-shrink: 0; }
+.logout-button { flex-shrink: 0; white-space: nowrap; }
 .content { padding: 40px 40px 20px; max-width: 1800px; width: 100%; margin: auto; }
 .page-heading { display: flex; align-items: center; justify-content: space-between; gap: 24px; margin-bottom: 32px; }
 .eyebrow { color: #8090a9; letter-spacing: 1.8px; font-size: 10px; font-weight: 650; }
@@ -78,4 +80,4 @@ a, button { -webkit-tap-highlight-color: transparent; }
 .ant-layout-sider-collapsed .brand { padding-inline: 16px; }
 .ant-layout-sider-collapsed .brand > span, .ant-layout-sider-collapsed .workspace-label, .ant-layout-sider-collapsed .sidebar-bottom { display: none; }
 @media (max-width: 1000px) { .content { padding: 28px 22px; } .page-heading { align-items: flex-start; flex-direction: column; } .topbar { padding-inline: 22px; } .login-form { padding: 35px; } }
-@media (max-width: 700px) { .login-page { grid-template-columns: 1fr; } .login-story { min-height: auto; padding: 0 28px; } .login-story .brand { padding-block: 24px; } .login-copy { padding: 0 0 30px; } .login-copy h1 { font-size: 32px; letter-spacing: -.8px; } .login-copy p, .login-copy .ant-space, .login-footer { display: none; } .login-form { padding: 32px 24px; } .topbar > .ant-space:first-child { display: none; } .topbar { justify-content: flex-end; padding: 0 12px; } .content { padding: 24px 14px; } .page-heading h1 { font-size: 25px; } .file-toolbar { padding: 16px; flex-wrap: wrap; } .ant-tag { white-space: normal; } }
+@media (max-width: 700px) { .login-page { grid-template-columns: 1fr; } .login-story { min-height: auto; padding: 0 28px; } .login-story .brand { padding-block: 24px; } .login-copy { padding: 0 0 30px; } .login-copy h1 { font-size: 32px; letter-spacing: -.8px; } .login-copy p, .login-copy .ant-space, .login-footer { display: none; } .login-form { padding: 32px 24px; } .topbar > .ant-space:first-child { display: none; } .topbar { justify-content: flex-end; padding: 0 12px; } .content { padding: 24px 14px; } .page-heading h1 { font-size: 25px; } .file-toolbar { padding: 16px; flex-wrap: wrap; } .ant-tag { white-space: normal; } .topbar .scope-badge { display: none; } }
