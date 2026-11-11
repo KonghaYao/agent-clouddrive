@@ -316,6 +316,7 @@ func (p *conversionProgress) result(engine ports.EngineInfo) (ports.ConversionRe
 		keys = append(keys, page)
 	}
 	sort.Ints(keys)
+	warnings := map[string]bool{}
 	for _, page := range keys {
 		ref := p.pages[page]
 		if out.Engine.Name == "" {
@@ -328,6 +329,18 @@ func (p *conversionProgress) result(engine ports.EngineInfo) (ports.ConversionRe
 			block = ref.Pages[0].Block
 		}
 		out.Pages = append(out.Pages, ports.ConversionPage{Page: page, Block: block, TextStatus: p.stages[page]["text"], DescriptionStatus: p.stages[page]["description"]})
+		for _, warning := range ref.Completeness.Warnings {
+			if warning != "" {
+				warnings[warning] = true
+			}
+		}
+	}
+	if len(warnings) > 0 {
+		out.Completeness.Warnings = make([]string, 0, len(warnings))
+		for warning := range warnings {
+			out.Completeness.Warnings = append(out.Completeness.Warnings, warning)
+		}
+		sort.Strings(out.Completeness.Warnings)
 	}
 	ready := 0
 	for page := 1; page <= p.total; page++ {

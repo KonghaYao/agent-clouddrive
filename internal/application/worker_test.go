@@ -45,6 +45,26 @@ func TestPageProvenanceIsNotInvented(t *testing.T) {
 		t.Fatal("invented page mapping", unmarked)
 	}
 }
+func TestPageReportPreservesWarnings(t *testing.T) {
+	p := &conversionProgress{
+		total: 1,
+		pages: map[int]ports.ConversionResult{1: {
+			Pages:        []ports.ConversionPage{{Page: 1, Block: "d1-b01"}},
+			Completeness: ports.Completeness{TotalPages: 1, Warnings: []string{"html_scripts_not_executed", "html_static_text_extraction"}},
+		}},
+		stages:    map[int]map[string]string{1: {"text": "ready", "description": "not_required"}},
+		attempts:  map[int]int32{1: 1},
+		preserved: map[int]bool{1: true},
+	}
+	result, ready := p.result(ports.EngineInfo{Name: "static-html-text", Version: "1"})
+	if ready != 1 || len(result.Completeness.Warnings) != 2 {
+		t.Fatalf("warnings were not preserved: ready=%d completeness=%+v", ready, result.Completeness)
+	}
+	if result.Completeness.Warnings[0] != "html_scripts_not_executed" || result.Completeness.Warnings[1] != "html_static_text_extraction" {
+		t.Fatalf("warnings are not stable: %v", result.Completeness.Warnings)
+	}
+}
+
 func TestConversionFailureClassification(t *testing.T) {
 	state, code, retry := classifyConversionError(ports.ErrLimit)
 	if state != "not_converted" || code != "limit_exceeded" || retry {
