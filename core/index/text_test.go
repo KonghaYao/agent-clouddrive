@@ -2,12 +2,21 @@ package index
 
 import "testing"
 
-func TestText(t *testing.T) {
-	for _, v := range []struct{ path, in, want string }{
-		{"a.MD", "研究", "研究"}, {"a.pdf", "binary", ""}, {"a.txt", "a\x00b", ""}, {"a.txt", "\xff", ""}, {"a.json", "{}", "{}"},
-	} {
-		if got := Text(v.path, []byte(v.in)); got != v.want {
-			t.Errorf("%s: %q", v.path, got)
-		}
+func TestExtract(t *testing.T) {
+	body, indexed, media := Extract("报告.md", []byte("# 中文\n内容"))
+	if !indexed || body != "# 中文\n内容" || media != "text/markdown" {
+		t.Fatalf("markdown: %q %v %q", body, indexed, media)
+	}
+	body, indexed, media = Extract("blob.bin", []byte{0, 1, 2})
+	if indexed || body != "" || media == "" {
+		t.Fatalf("binary: %q %v %q", body, indexed, media)
+	}
+	body, indexed, _ = Extract("broken.txt", []byte{0xff, 0xfe})
+	if indexed || body != "" {
+		t.Fatalf("invalid utf8 indexed: %q %v", body, indexed)
+	}
+	body, indexed, media = Extract("README", []byte("plain"))
+	if !indexed || body != "plain" || media != "text/plain" {
+		t.Fatalf("extensionless: %q %v %q", body, indexed, media)
 	}
 }

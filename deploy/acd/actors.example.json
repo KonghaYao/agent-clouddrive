@@ -1,0 +1,14 @@
+{
+  "actors": [
+    {
+      "id": "admin",
+      "tokens": ["replace-with-at-least-16-random-characters"],
+      "create_space": true
+    },
+    {
+      "id": "reader",
+      "tokens": ["replace-with-another-random-token"],
+      "create_space": false
+    }
+  ]
+}

@@ -1,4 +1,4 @@
-> **[ACD V2 Library Service](docs/library-v2.md)** · Start with `cmd/library` for project libraries, agent artifacts and shared version storage. The existing drive deployment is documented below.
+> **[ACD V2 Service](docs/acd-v2/README.md)** · Start with `cmd/acd` for generic spaces, versioned files and shared storage. The existing drive deployment is documented below.
 
 # Agent CloudDrive v1
 

@@ -2,64 +2,72 @@ package core
 
 import (
 	"context"
-	"crypto/rand"
 	_ "embed"
-	"encoding/hex"
+	"errors"
 	"fmt"
-	"strings"
-	"unicode/utf8"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-const MaxBytes = 16 << 20
-
 //go:embed schema.sql
-var schema string
+var schemaV1 string
 
-// Migrate serializes concurrent first starts and never touches legacy tables.
-func Migrate(ctx context.Context, db *pgxpool.Pool) error {
-	tx, err := db.Begin(ctx)
+type migration struct {
+	version int
+	body    string
+}
+
+// Migrations are append-only. Never edit an applied migration; add a new one.
+var migrations = []migration{{version: 1, body: schemaV1}}
+
+// Migrate applies missing schema versions exactly once. An advisory lock
+// serializes concurrent first starts. A started write transaction never sees
+// repeated DDL because already-applied versions are skipped without touching
+// tables or indexes.
+func Migrate(ctx context.Context, pool *pgxpool.Pool) error {
+	tx, err := pool.Begin(ctx)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback(context.Background())
-	if _, err = tx.Exec(ctx, "SELECT pg_advisory_xact_lock(719240102)"); err != nil {
+	if _, err = tx.Exec(ctx, `SELECT pg_advisory_xact_lock(842114977)`); err != nil {
 		return err
 	}
-	// Replaying CREATE INDEX IF NOT EXISTS still takes table locks. A
-	// second instance starting during a write must skip already applied DDL.
-	var initialized bool
-	if err = tx.QueryRow(ctx, "SELECT to_regclass('acd_library.schema_migrations') IS NOT NULL").Scan(&initialized); err != nil {
+	if _, err = tx.Exec(ctx, `CREATE SCHEMA IF NOT EXISTS acd`); err != nil {
 		return err
 	}
-	if initialized {
-		var current int
-		if err = tx.QueryRow(ctx, "SELECT max(version) FROM acd_library.schema_migrations").Scan(&current); err != nil {
+	if _, err = tx.Exec(ctx, `CREATE TABLE IF NOT EXISTS acd.schema_migrations (
+		version integer PRIMARY KEY,
+		applied_at timestamptz NOT NULL DEFAULT clock_timestamp())`); err != nil {
+		return err
+	}
+	var current int
+	if err = tx.QueryRow(ctx, `SELECT coalesce(max(version),0) FROM acd.schema_migrations`).Scan(&current); err != nil {
+		return err
+	}
+	for _, m := range migrations {
+		if m.version <= current {
+			continue
+		}
+		if _, err = tx.Exec(ctx, m.body); err != nil {
+			return fmt.Errorf("apply schema version %d: %w", m.version, err)
+		}
+		if _, err = tx.Exec(ctx, `INSERT INTO acd.schema_migrations(version) VALUES($1)`, m.version); err != nil {
 			return err
 		}
-		if current != 1 {
-			return fmt.Errorf("unsupported Library schema version %d", current)
-		}
-		return tx.Commit(ctx)
-	}
-	if _, err = tx.Exec(ctx, schema); err != nil {
-		return err
 	}
 	return tx.Commit(ctx)
 }
-func newID() string { var b [16]byte; rand.Read(b[:]); return hex.EncodeToString(b[:]) }
-func checkActor(a Actor, write bool) error {
-	for _, s := range []string{a.Space, a.ID} {
-		if len(s) > 128 || strings.TrimSpace(s) == "" || strings.ContainsRune(s, 0) || !utf8.ValidString(s) {
-			return ErrForbidden
-		}
-	}
-	if write && !a.Write {
-		return ErrForbidden
-	}
-	return nil
-}
 
-// Valid reports whether the identity can be used for scoped reads.
-func (a Actor) Valid() bool { return checkActor(a, false) == nil }
+// SchemaVersion returns the highest applied schema version.
+func SchemaVersion(ctx context.Context, q interface {
+	QueryRow(context.Context, string, ...any) pgx.Row
+}) (int, error) {
+	var version int
+	err := q.QueryRow(ctx, `SELECT coalesce(max(version),0) FROM acd.schema_migrations`).Scan(&version)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return 0, nil
+	}
+	return version, err
+}

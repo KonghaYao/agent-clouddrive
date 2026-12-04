@@ -2,39 +2,132 @@ package core
 
 import (
 	"context"
+	"encoding/json"
+	"strconv"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 )
 
-// Search returns current versions only. Match literal substrings including
-// short Chinese queries and SQL wildcard characters.
-func (s *Store) Search(ctx context.Context, a Actor, q string) ([]Version, error) {
-	if err := checkActor(a, false); err != nil {
-		return nil, err
+func (s *Store) Search(ctx context.Context, p Principal, spaceID string, in SearchInput) (SearchPage, error) {
+	if err := checkPrincipal(p); err != nil {
+		return SearchPage{}, err
 	}
-	q = strings.TrimSpace(q)
-	if q == "" || len(q) > 512 || !utf8.ValidString(q) || strings.ContainsRune(q, 0) {
-		return nil, ErrInvalid
-	}
-	pattern := "%" + strings.NewReplacer("!", "!!", "%", "!%", "_", "!_").Replace(q) + "%"
-	rows, err := s.db.Query(ctx, `WITH hits AS (
- SELECT id FROM acd_library.files WHERE space=$1 AND lower(path) LIKE lower($2) ESCAPE '!'
- UNION
- SELECT f.id FROM acd_library.versions v JOIN acd_library.files f ON f.space=v.space AND f.head=v.id
- WHERE v.space=$1 AND lower(v.body) LIKE lower($2) ESCAPE '!'
- ) SELECT `+versionColumns+` FROM acd_library.files f JOIN hits h ON h.id=f.id
- JOIN acd_library.versions v ON v.space=f.space AND v.id=f.head WHERE f.space=$1 ORDER BY f.path`, a.Space, pattern)
+	policy, err := s.policy(ctx, s.db, p.ID, spaceID)
 	if err != nil {
-		return nil, err
+		return SearchPage{}, err
+	}
+	if err = requireRole(policy, RoleReader); err != nil {
+		return SearchPage{}, err
+	}
+	query := strings.TrimSpace(in.Query)
+	if len(query) > 512 || !utf8.ValidString(query) || strings.IndexFunc(query, unicode.IsControl) != -1 {
+		return SearchPage{}, invalidf("query is invalid")
+	}
+	var prefix string
+	if in.Prefix != "" {
+		prefix, err = NormalizePath(in.Prefix)
+		if err != nil {
+			return SearchPage{}, err
+		}
+	}
+	metadata, err := ValidateSearchMetadata(in.Metadata)
+	if err != nil {
+		return SearchPage{}, err
+	}
+	if query == "" && prefix == "" && len(metadata) == 0 {
+		return SearchPage{}, invalidf("query, prefix or metadata filter is required")
+	}
+	metadataJSON := []byte("{}")
+	if len(metadata) > 0 {
+		metadataJSON, err = CanonicalMetadata(metadata)
+		if err != nil {
+			return SearchPage{}, err
+		}
+	}
+	queryHash := fingerprint(struct {
+		Query    string         `json:"query"`
+		Prefix   string         `json:"prefix"`
+		Metadata map[string]any `json:"metadata"`
+	}{query, prefix, metadata})
+	limit, err := pageLimit(in.Limit)
+	if err != nil {
+		return SearchPage{}, err
+	}
+	cursor, err := decodeCursor(in.Cursor, "search", spaceID)
+	if err != nil {
+		return SearchPage{}, err
+	}
+	if cursor != nil && cursor.Query != queryHash {
+		return SearchPage{}, invalidf("cursor belongs to another search")
+	}
+
+	args := []any{spaceID}
+	filter := ` AND f.deleted_at IS NULL AND (f.expires_at IS NULL OR f.expires_at > clock_timestamp())
+		AND sd.version_id=f.head_version_id`
+	if query != "" {
+		args = append(args, likePattern(query))
+		filter += ` AND (sd.name ILIKE $` + strconv.Itoa(len(args)) + ` ESCAPE '!'
+			OR sd.path ILIKE $` + strconv.Itoa(len(args)) + ` ESCAPE '!'
+			OR sd.body ILIKE $` + strconv.Itoa(len(args)) + ` ESCAPE '!')`
+	}
+	if prefix != "" && prefix != "/" {
+		args = append(args, prefix)
+		n := strconv.Itoa(len(args))
+		filter += ` AND (sd.path=$` + n + ` OR left(sd.path,char_length($` + n + `)+1)=$` + n + ` || '/')`
+	}
+	if len(metadata) > 0 {
+		args = append(args, string(metadataJSON))
+		filter += ` AND sd.metadata @> $` + strconv.Itoa(len(args)) + `::jsonb`
+	}
+	if cursor != nil {
+		args = append(args, cursor.Path, cursor.ID)
+		filter += ` AND (sd.path,sd.file_id) > ($` + strconv.Itoa(len(args)-1) + `,$` + strconv.Itoa(len(args)) + `)`
+	}
+	sql := `SELECT sd.file_id,sd.name,sd.path,sd.version_id,v.seq,v.blob_hash,v.size,sd.media_type,
+		v.author,v.created_at,sd.indexed,sd.metadata::text
+		FROM acd.search_docs sd
+		JOIN acd.files f ON f.space_id=sd.space_id AND f.entry_id=sd.file_id
+		JOIN acd.versions v ON v.space_id=sd.space_id AND v.file_id=sd.file_id AND v.id=sd.version_id
+		WHERE sd.space_id=$1` + filter + ` ORDER BY sd.path,sd.file_id LIMIT $` + strconv.Itoa(len(args)+1)
+	args = append(args, limit+1)
+	rows, err := s.db.Query(ctx, sql, args...)
+	if err != nil {
+		return SearchPage{}, err
 	}
 	defer rows.Close()
-	result := []Version{}
+	out := SearchPage{Hits: []SearchHit{}}
 	for rows.Next() {
-		v, err := scanVersion(rows)
-		if err != nil {
-			return nil, err
+		var (
+			hit      SearchHit
+			metadata []byte
+		)
+		if err = rows.Scan(&hit.FileID, &hit.Name, &hit.Path, &hit.VersionID, &hit.Seq, &hit.Hash,
+			&hit.Size, &hit.MediaType, &hit.Author, &hit.CreatedAt, &hit.Indexed, &metadata); err != nil {
+			return SearchPage{}, err
 		}
-		result = append(result, v)
+		if err = json.Unmarshal(metadata, &hit.Metadata); err != nil {
+			return SearchPage{}, err
+		}
+		if hit.Metadata == nil {
+			hit.Metadata = map[string]any{}
+		}
+		hit.SpaceID = spaceID
+		out.Hits = append(out.Hits, hit)
 	}
-	return result, rows.Err()
+	if err = rows.Err(); err != nil {
+		return SearchPage{}, err
+	}
+	if len(out.Hits) > limit {
+		out.Hits = out.Hits[:limit]
+		last := out.Hits[limit-1]
+		out.NextCursor = encodeCursor(pageCursor{Kind: "search", Space: spaceID, Query: queryHash,
+			Path: last.Path, ID: last.FileID})
+	}
+	return out, nil
+}
+
+func likePattern(q string) string {
+	r := strings.NewReplacer("!", "!!", "%", "!%", "_", "!_")
+	return "%" + r.Replace(q) + "%"
 }

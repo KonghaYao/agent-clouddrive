@@ -27,9 +27,9 @@ func TestRepairS3MinIORangeIntegration(t *testing.T) {
 		region = "us-east-1"
 	}
 	s, err := NewS3(S3Config{
-		Endpoint:  endpoint,
-		Region:    region,
-		Bucket:    os.Getenv("DRIVE_TEST_S3_BUCKET"),
+		Endpoint:       endpoint,
+		Region:         region,
+		Bucket:         os.Getenv("DRIVE_TEST_S3_BUCKET"),
 		AccessKey:      os.Getenv("DRIVE_TEST_S3_ACCESS_KEY"),
 		SecretKey:      os.Getenv("DRIVE_TEST_S3_SECRET_KEY"),
 		ForcePathStyle: true,

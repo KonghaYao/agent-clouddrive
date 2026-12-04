@@ -1,0 +1,47 @@
+# Example only. Replace every credential and token before use.
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: acd
+      POSTGRES_PASSWORD: change-me
+      POSTGRES_DB: acd
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U acd -d acd"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  acd:
+    build:
+      context: ../..
+      dockerfile: deploy/acd/Dockerfile
+      args:
+        # Override on networks where proxy.golang.org is unreachable.
+        GOPROXY: ${ACD_GOPROXY:-https://proxy.golang.org,direct}
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      ACD_DATABASE_URL: postgres://acd:change-me@postgres:5432/acd?sslmode=disable
+      ACD_BLOB_DIR: /data/blobs
+      ACD_ACTORS_FILE: /run/secrets/actors.json
+      ACD_ADDR: 0.0.0.0:8090
+      ACD_LOG_LEVEL: info
+    volumes:
+      - blobs:/data/blobs
+      - ./actors.example.json:/run/secrets/actors.json:ro
+    ports:
+      - "8090:8090"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8090/readyz >/dev/null"]
+      interval: 10s
+      timeout: 3s
+      retries: 12
+    stop_grace_period: 20s
+
+volumes:
+  pgdata:
+  blobs:
