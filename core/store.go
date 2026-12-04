@@ -253,40 +253,92 @@ func (s *Store) ListSpaces(ctx context.Context, p Principal) ([]Space, error) {
 	return out, rows.Err()
 }
 
-// GrantRole creates or replaces a space grant. Removing the last owner is
-// rejected so a space cannot become unmanaged.
-func (s *Store) GrantRole(ctx context.Context, spaceID, actorID string, role Role) error {
+func validateGrant(spaceID, actorID string, role Role) error {
 	if !validID(spaceID) || !validActorID(actorID) {
 		return invalidf("space and actor are required")
 	}
 	if role != RoleReader && role != RoleWriter && role != RoleOwner {
 		return invalidf("role must be reader, writer or owner")
 	}
+	return nil
+}
+
+// lockSpace serializes every grant change for one space. Taking the row lock
+// before reading the target grant makes concurrent demotions/revocations of
+// two owners observe each other, so the last-owner invariant holds.
+func lockSpace(ctx context.Context, tx pgx.Tx, spaceID string) error {
+	var id string
+	err := tx.QueryRow(ctx, `SELECT id FROM acd.spaces WHERE id=$1 FOR UPDATE`, spaceID).Scan(&id)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ErrNotFound
+	}
+	return err
+}
+
+// requireOwner authorizes the caller inside the grant transaction.
+func (s *Store) requireOwner(ctx context.Context, q dbtx, p Principal, spaceID string) error {
+	policy, err := s.policy(ctx, q, p.ID, spaceID)
+	if err != nil {
+		return err
+	}
+	return requireRole(policy, RoleOwner)
+}
+
+func (s *Store) grantTx(ctx context.Context, tx pgx.Tx, spaceID, actorID string, role Role) (Grant, error) {
+	var old Role
+	err := tx.QueryRow(ctx, `SELECT role FROM acd.grants WHERE space_id=$1 AND actor_id=$2 FOR UPDATE`,
+		spaceID, actorID).Scan(&old)
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return Grant{}, err
+	}
+	if old == RoleOwner && role != RoleOwner {
+		if err = s.ensureAnotherOwner(ctx, tx, spaceID, actorID); err != nil {
+			return Grant{}, err
+		}
+	}
+	var g Grant
+	err = tx.QueryRow(ctx, `INSERT INTO acd.grants(actor_id,space_id,role) VALUES($1,$2,$3)
+		ON CONFLICT(actor_id,space_id) DO UPDATE SET role=EXCLUDED.role
+		RETURNING actor_id,space_id,role,created_at`, actorID, spaceID, role).
+		Scan(&g.ActorID, &g.SpaceID, &g.Role, &g.CreatedAt)
+	return g, err
+}
+
+func (s *Store) revokeGrantTx(ctx context.Context, tx pgx.Tx, spaceID, actorID string) error {
+	var role Role
+	err := tx.QueryRow(ctx, `SELECT role FROM acd.grants WHERE space_id=$1 AND actor_id=$2 FOR UPDATE`,
+		spaceID, actorID).Scan(&role)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ErrNotFound
+	}
+	if err != nil {
+		return err
+	}
+	if role == RoleOwner {
+		if err = s.ensureAnotherOwner(ctx, tx, spaceID, actorID); err != nil {
+			return err
+		}
+	}
+	_, err = tx.Exec(ctx, `DELETE FROM acd.grants WHERE space_id=$1 AND actor_id=$2`, spaceID, actorID)
+	return err
+}
+
+// GrantRole creates or replaces a space grant. It is the administrative (CLI)
+// entry point: the caller is trusted and no principal is checked, but every
+// change is still serialized per space and cannot remove the last owner.
+func (s *Store) GrantRole(ctx context.Context, spaceID, actorID string, role Role) error {
+	if err := validateGrant(spaceID, actorID, role); err != nil {
+		return err
+	}
 	tx, err := s.db.Begin(ctx)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback(context.Background())
-	var exists bool
-	if err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM acd.spaces WHERE id=$1)`, spaceID).Scan(&exists); err != nil {
+	if err = lockSpace(ctx, tx, spaceID); err != nil {
 		return err
 	}
-	if !exists {
-		return ErrNotFound
-	}
-	var old Role
-	err = tx.QueryRow(ctx, `SELECT role FROM acd.grants WHERE space_id=$1 AND actor_id=$2 FOR UPDATE`, spaceID, actorID).Scan(&old)
-	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
-		return err
-	}
-	if old == RoleOwner && role != RoleOwner {
-		if err = s.ensureAnotherOwner(ctx, tx, spaceID, actorID); err != nil {
-			return err
-		}
-	}
-	_, err = tx.Exec(ctx, `INSERT INTO acd.grants(actor_id,space_id,role) VALUES($1,$2,$3)
-		ON CONFLICT(actor_id,space_id) DO UPDATE SET role=EXCLUDED.role`, actorID, spaceID, role)
-	if err != nil {
+	if _, err = s.grantTx(ctx, tx, spaceID, actorID, role); err != nil {
 		return err
 	}
 	return tx.Commit(ctx)
@@ -301,23 +353,90 @@ func (s *Store) RevokeGrant(ctx context.Context, spaceID, actorID string) error 
 		return err
 	}
 	defer tx.Rollback(context.Background())
-	var role Role
-	err = tx.QueryRow(ctx, `SELECT role FROM acd.grants WHERE space_id=$1 AND actor_id=$2 FOR UPDATE`, spaceID, actorID).Scan(&role)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return ErrNotFound
-	}
-	if err != nil {
+	if err = lockSpace(ctx, tx, spaceID); err != nil {
 		return err
 	}
-	if role == RoleOwner {
-		if err = s.ensureAnotherOwner(ctx, tx, spaceID, actorID); err != nil {
-			return err
-		}
-	}
-	if _, err = tx.Exec(ctx, `DELETE FROM acd.grants WHERE space_id=$1 AND actor_id=$2`, spaceID, actorID); err != nil {
+	if err = s.revokeGrantTx(ctx, tx, spaceID, actorID); err != nil {
 		return err
 	}
 	return tx.Commit(ctx)
+}
+
+// GrantAs creates or replaces a grant on behalf of an authenticated principal.
+// Only a space owner may manage grants; reader/writer receives forbidden and a
+// non-member or missing space is indistinguishable from not found.
+func (s *Store) GrantAs(ctx context.Context, p Principal, spaceID, actorID string, role Role) (Grant, error) {
+	if err := checkPrincipal(p); err != nil {
+		return Grant{}, err
+	}
+	tx, err := s.db.Begin(ctx)
+	if err != nil {
+		return Grant{}, err
+	}
+	defer tx.Rollback(context.Background())
+	if err = s.requireOwner(ctx, tx, p, spaceID); err != nil {
+		return Grant{}, err
+	}
+	if err = validateGrant(spaceID, actorID, role); err != nil {
+		return Grant{}, err
+	}
+	if err = lockSpace(ctx, tx, spaceID); err != nil {
+		return Grant{}, err
+	}
+	// Re-check after acquiring the lock so a concurrent revocation of the
+	// caller cannot race between authorization and the write.
+	if err = s.requireOwner(ctx, tx, p, spaceID); err != nil {
+		return Grant{}, err
+	}
+	g, err := s.grantTx(ctx, tx, spaceID, actorID, role)
+	if err != nil {
+		return Grant{}, err
+	}
+	if err = tx.Commit(ctx); err != nil {
+		return Grant{}, err
+	}
+	return g, nil
+}
+
+// RevokeGrantAs removes a grant on behalf of an authenticated principal. The
+// owner check, last-owner check and delete share one transaction and one space
+// row lock.
+func (s *Store) RevokeGrantAs(ctx context.Context, p Principal, spaceID, actorID string) error {
+	if err := checkPrincipal(p); err != nil {
+		return err
+	}
+	tx, err := s.db.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(context.Background())
+	if err = s.requireOwner(ctx, tx, p, spaceID); err != nil {
+		return err
+	}
+	if !validID(spaceID) || !validActorID(actorID) {
+		return invalidf("space and actor are required")
+	}
+	if err = lockSpace(ctx, tx, spaceID); err != nil {
+		return err
+	}
+	if err = s.requireOwner(ctx, tx, p, spaceID); err != nil {
+		return err
+	}
+	if err = s.revokeGrantTx(ctx, tx, spaceID, actorID); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}
+
+// ListGrantsAs returns a space's grants to an owner only.
+func (s *Store) ListGrantsAs(ctx context.Context, p Principal, spaceID string) ([]Grant, error) {
+	if err := checkPrincipal(p); err != nil {
+		return nil, err
+	}
+	if err := s.requireOwner(ctx, s.db, p, spaceID); err != nil {
+		return nil, err
+	}
+	return s.listGrants(ctx, s.db, spaceID)
 }
 
 func (s *Store) ensureAnotherOwner(ctx context.Context, tx pgx.Tx, spaceID, except string) error {
@@ -332,11 +451,8 @@ func (s *Store) ensureAnotherOwner(ctx context.Context, tx pgx.Tx, spaceID, exce
 	return nil
 }
 
-func (s *Store) ListGrants(ctx context.Context, spaceID string) ([]Grant, error) {
-	if !validID(spaceID) {
-		return nil, invalidf("space is required")
-	}
-	rows, err := s.db.Query(ctx, `SELECT actor_id,space_id,role,created_at FROM acd.grants
+func (s *Store) listGrants(ctx context.Context, q dbtx, spaceID string) ([]Grant, error) {
+	rows, err := q.Query(ctx, `SELECT actor_id,space_id,role,created_at FROM acd.grants
 		WHERE space_id=$1 ORDER BY actor_id`, spaceID)
 	if err != nil {
 		return nil, err
@@ -351,6 +467,15 @@ func (s *Store) ListGrants(ctx context.Context, spaceID string) ([]Grant, error)
 		out = append(out, g)
 	}
 	return out, rows.Err()
+}
+
+// ListGrants is the administrative (CLI) listing. It does not authenticate a
+// principal; protocol callers must use ListGrantsAs.
+func (s *Store) ListGrants(ctx context.Context, spaceID string) ([]Grant, error) {
+	if !validID(spaceID) {
+		return nil, invalidf("space is required")
+	}
+	return s.listGrants(ctx, s.db, spaceID)
 }
 
 func (s *Store) fixedFolderAllowed(ctx context.Context, q dbtx, spaceID, parentPath string) (bool, error) {

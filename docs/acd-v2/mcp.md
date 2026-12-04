@@ -56,6 +56,9 @@ Successes put the payload in `structuredContent` (the same JSON shapes as
 
 ## Tools
 
+The server exposes 17 tools. Every tool is a thin adapter over `core.Store`;
+space roles apply exactly as they do over REST.
+
 ### `space_list`
 
 Arguments: none. Result: `{"spaces": Space[]}` — only spaces visible to the
@@ -76,7 +79,7 @@ Result: `Space`.
 | `space_id` | string | yes | Space id |
 | `parent_id` | string | no | Omit for the root |
 | `cursor` | string | no | Opaque cursor |
-| `limit` | integer | no | Page size |
+| `limit` | integer | no | Page size; 0 or omitted = 50, maximum 200 |
 
 Result: `{entries: Entry[], next_cursor?}`.
 
@@ -166,7 +169,7 @@ Result: `File` including the current `head`.
 | `revision` | integer | yes | Optimistic precondition |
 | `path` | string | no | Move or rename |
 | `metadata` | object | no | Replaces the whole metadata object |
-| `expires_at` | RFC 3339 string | no | Sets expiry |
+| `expires_at` | RFC 3339 string | no | Sets expiry; must be later than the current time |
 | `clear_expiry` | boolean | no | Clears expiry |
 | `deleted` | boolean | no | Soft-delete; cannot be combined with other updates |
 
@@ -191,7 +194,8 @@ Result: `{"deleted": true}`. History and shares stop resolving; bytes await GC.
 | `cursor` | string | no |
 | `limit` | integer | no |
 
-Result: `{versions: Version[], next_cursor?}`, newest first.
+Result: `{versions: Version[], next_cursor?}`, newest first. `limit` 0 or
+omitted means 50; the maximum is 200.
 
 ### `version_read`
 
@@ -214,14 +218,51 @@ Result: `{"version": Version, "text": string}`. Only UTF-8 content of at most
 | `prefix` | string | no | Folder path prefix |
 | `metadata` | object | no | Exact-match filters |
 | `cursor` | string | no | Opaque cursor |
-| `limit` | integer | no | Page size |
+| `limit` | integer | no | Page size; 0 or omitted = 50, maximum 200 |
 
 Result: `{hits: SearchHit[], next_cursor?}`. Only the current head of live,
-unexpired files is searched; superseded text never appears.
+unexpired files is searched; superseded text never appears. At least one of
+`query`, `prefix` or `metadata` is required; an unfiltered search returns
+`invalid_input`.
+
+### `grant_list`
+
+| Argument | Type | Required |
+| --- | --- | --- |
+| `space_id` | string | yes |
+
+Result: `{"grants": Grant[]}`. Owner only; readers and writers receive
+`forbidden`, non-members and missing spaces receive `not_found`.
+
+### `grant_set`
+
+| Argument | Type | Required | Meaning |
+| --- | --- | --- | --- |
+| `space_id` | string | yes | Space id |
+| `actor_id` | string | yes | Identity receiving the role |
+| `role` | string | yes | `reader`, `writer` or `owner` |
+
+Result: `Grant` (`actor_id`, `space_id`, `role`, `created_at`). Owner only.
+Creates the grant when absent and replaces the role when present; `created_at`
+is preserved. Demoting the last owner returns `path_conflict`.
+
+### `grant_revoke`
+
+| Argument | Type | Required |
+| --- | --- | --- |
+| `space_id` | string | yes |
+| `actor_id` | string | yes |
+
+Result: `{"revoked": true}`. Owner only; removing the last owner returns
+`path_conflict`.
 
 ## Limits
 
-- MCP request bodies are capped at 8 MiB.
+- MCP request bodies are capped at 8 MiB. A larger request is rejected by the
+  transport layer with HTTP 413 and a plain-text body.
+- Tool-level errors are always a JSON `{"code","message"}` object in the first
+  text content block, including schema validation errors.
 - Inline `text` is capped at 1 MiB; use REST for binary or larger content.
 - Extra unknown arguments are rejected by the tool schema.
+- List `limit` defaults to 50 when omitted or 0 and may not exceed 200.
 - Errors never include storage paths, SQL or driver details.

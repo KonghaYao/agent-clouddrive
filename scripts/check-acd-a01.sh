@@ -126,11 +126,12 @@ expected = {"/healthz", "/readyz", "/v2/spaces", "/v2/spaces/{space}", "/v2/spac
             "/v2/spaces/{space}/resolve", "/v2/spaces/{space}/folders", "/v2/spaces/{space}/folders/{id}",
             "/v2/spaces/{space}/writes", "/v2/spaces/{space}/files/{id}", "/v2/spaces/{space}/files/{id}/versions",
             "/v2/spaces/{space}/versions/{id}", "/v2/spaces/{space}/versions/{id}/content",
-            "/v2/spaces/{space}/search", "/v2/spaces/{space}/shares", "/v2/spaces/{space}/shares/{id}", "/s/{token}"}
+            "/v2/spaces/{space}/search", "/v2/spaces/{space}/shares", "/v2/spaces/{space}/shares/{id}",
+            "/v2/spaces/{space}/grants", "/v2/spaces/{space}/grants/{actor}", "/s/{token}"}
 print("paths=%d" % len(paths), file=out)
 for p in paths:
     print(p, file=out)
-if set(paths) != expected or len(paths) != 17:
+if set(paths) != expected or len(paths) != 19:
     print("unexpected paths: %s" % (set(paths) ^ expected), file=out)
     raise SystemExit(1)
 if any(word in p.lower() for p in paths for word in ("project", "board", "session", "task", "agent")):
@@ -149,9 +150,9 @@ data = json.load(open(sys.argv[1]))
 names = sorted(t["name"] for t in data["result"]["tools"])
 expected = sorted(["space_list", "space_get", "entry_list", "entry_resolve", "folder_create", "folder_move",
                    "folder_delete", "file_write", "file_get", "file_update", "file_delete", "version_list",
-                   "version_read", "file_search"])
-if names != expected:
-    print("MCP tools mismatch: %s" % names)
+                   "version_read", "file_search", "grant_list", "grant_set", "grant_revoke"])
+if names != expected or len(names) != 17:
+    print("MCP tools mismatch (%d): %s" % (len(names), names))
     raise SystemExit(1)
 print("MCP tools: %d generic tools" % len(names))
 PY

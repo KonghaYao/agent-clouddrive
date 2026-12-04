@@ -52,24 +52,24 @@ func (s *Store) PatchFile(ctx context.Context, p Principal, spaceID, fileID stri
 		}
 	}
 	var (
-		oldPath, oldName string
-		revision         int64
-		expires          *time.Time
-		deleted          *time.Time
-		contentType      string
-		metadataRaw      []byte
-		headVersion      string
-		docBody          *string
-		docIndexed       *bool
-		wasLive          bool
+		oldPath, oldName, oldParentID string
+		revision                      int64
+		expires                       *time.Time
+		deleted                       *time.Time
+		contentType                   string
+		metadataRaw                   []byte
+		headVersion                   string
+		docBody                       *string
+		docIndexed                    *bool
+		wasLive                       bool
 	)
-	err = tx.QueryRow(ctx, `SELECT e.path,e.name,e.revision,f.expires_at,f.deleted_at,f.content_type,
+	err = tx.QueryRow(ctx, `SELECT e.path,e.name,coalesce(e.parent_id,''),e.revision,f.expires_at,f.deleted_at,f.content_type,
 		f.metadata::text,f.head_version_id,sd.body,sd.indexed,
 		(f.deleted_at IS NULL AND (f.expires_at IS NULL OR f.expires_at > clock_timestamp())) AS live
 		FROM acd.entries e JOIN acd.files f ON f.space_id=e.space_id AND f.entry_id=e.id
 		LEFT JOIN acd.search_docs sd ON sd.space_id=f.space_id AND sd.file_id=f.entry_id
 		WHERE e.space_id=$1 AND e.id=$2 AND e.kind='file' FOR UPDATE OF e,f`, spaceID, fileID).
-		Scan(&oldPath, &oldName, &revision, &expires, &deleted, &contentType,
+		Scan(&oldPath, &oldName, &oldParentID, &revision, &expires, &deleted, &contentType,
 			&metadataRaw, &headVersion, &docBody, &docIndexed, &wasLive)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return File{}, ErrNotFound
@@ -92,6 +92,7 @@ func (s *Store) PatchFile(ctx context.Context, p Principal, spaceID, fileID stri
 	}
 
 	newPath, newName := oldPath, oldName
+	newParentID := oldParentID
 	moved := false
 	if in.Path != nil && targetPath != oldPath {
 		parentPath := ParentPath(targetPath)
@@ -122,6 +123,7 @@ func (s *Store) PatchFile(ctx context.Context, p Principal, spaceID, fileID stri
 			return File{}, conflictf(ErrPathConflict, "target path already exists")
 		}
 		newPath, newName, moved = targetPath, BaseName(targetPath), true
+		newParentID = parentID
 	}
 
 	newMetadataRaw := metadataRaw
@@ -173,9 +175,9 @@ func (s *Store) PatchFile(ctx context.Context, p Principal, spaceID, fileID stri
 		newBody, newIndexed, _ = index.Extract(newName, data)
 	}
 
-	result, err := tx.Exec(ctx, `UPDATE acd.entries SET path=$3,name=$4,revision=revision+1
+	result, err := tx.Exec(ctx, `UPDATE acd.entries SET path=$3,name=$4,parent_id=$6,revision=revision+1
 		WHERE space_id=$1 AND id=$2 AND revision=$5 AND kind='file'`,
-		spaceID, fileID, newPath, newName, in.Revision)
+		spaceID, fileID, newPath, newName, in.Revision, newParentID)
 	if isUniqueViolation(err) {
 		return File{}, conflictf(ErrPathConflict, "target path already exists")
 	}

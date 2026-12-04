@@ -71,7 +71,7 @@ func TestA15ProtocolParity(t *testing.T) {
 	}
 	wantTools := []string{"space_list", "space_get", "entry_list", "entry_resolve", "folder_create",
 		"folder_move", "folder_delete", "file_write", "file_get", "file_update", "file_delete",
-		"version_list", "version_read", "file_search"}
+		"version_list", "version_read", "file_search", "grant_list", "grant_set", "grant_revoke"}
 	if len(names) != len(wantTools) {
 		t.Fatalf("MCP exposed %d tools: %v", len(names), names)
 	}

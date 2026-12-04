@@ -5,7 +5,9 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"time"
@@ -20,10 +22,11 @@ type actorKey struct{}
 
 func Handler(store *core.Store, auth *acdauth.Authenticator, logger *slog.Logger) http.Handler {
 	_ = logger
-	srv := mcp.NewServer(&mcp.Implementation{Name: "agent-clouddrive", Version: "2.0.0"}, nil)
+	srv := mcp.NewServer(&mcp.Implementation{Name: "agent-clouddrive", Version: "2.0.1"}, nil)
 	registerTools(srv, store)
+	srv.AddReceivingMiddleware(normalizeToolErrors)
 	stream := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return srv },
-		&mcp.StreamableHTTPOptions{Stateless: true, JSONResponse: true})
+		&mcp.StreamableHTTPOptions{Stateless: true, JSONResponse: true, MaxRequestBodyBytes: 8 << 20})
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		token, ok := acdauth.Bearer(r)
@@ -39,8 +42,77 @@ func Handler(store *core.Store, auth *acdauth.Authenticator, logger *slog.Logger
 			return
 		}
 		r.Body = http.MaxBytesReader(w, r.Body, 8<<20)
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			var maxErr *http.MaxBytesError
+			if errors.As(err, &maxErr) {
+				http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)
+				return
+			}
+			writeRPCError(w, http.StatusBadRequest, "request body could not be read")
+			return
+		}
+		// The MCP SDK decodes JSON without rejecting invalid UTF-8, which would
+		// turn malformed argument bytes into U+FFFD. Validate the raw body first
+		// and fail as a JSON-RPC parse error.
+		if !utf8.Valid(body) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"request body is not valid UTF-8"}}`))
+			return
+		}
+		r.Body = io.NopCloser(bytes.NewReader(body))
 		stream.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), actorKey{}, principal)))
 	})
+}
+
+func writeRPCError(w http.ResponseWriter, status int, message string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      nil,
+		"error":   map[string]any{"code": -32700, "message": message},
+	})
+}
+
+// normalizeToolErrors makes every tool error a machine-readable
+// {"code","message"} object. The SDK reports schema validation failures as
+// plain text through CallToolResult.SetError; domain errors already carry the
+// JSON payload and are left untouched.
+func normalizeToolErrors(next mcp.MethodHandler) mcp.MethodHandler {
+	return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
+		result, err := next(ctx, method, req)
+		if err != nil || method != "tools/call" {
+			return result, err
+		}
+		res, ok := result.(*mcp.CallToolResult)
+		if !ok || res == nil || !res.IsError {
+			return result, err
+		}
+		for _, content := range res.Content {
+			text, ok := content.(*mcp.TextContent)
+			if !ok || isErrorPayload(text.Text) {
+				continue
+			}
+			normalized, _ := json.Marshal(map[string]string{"code": "invalid_input", "message": text.Text})
+			text.Text = string(normalized)
+		}
+		return res, nil
+	}
+}
+
+func isErrorPayload(text string) bool {
+	var payload map[string]any
+	if err := json.Unmarshal([]byte(text), &payload); err != nil {
+		return false
+	}
+	code, ok := payload["code"].(string)
+	if !ok || code == "" {
+		return false
+	}
+	message, ok := payload["message"].(string)
+	return ok && message != ""
 }
 
 func registerTools(srv *mcp.Server, store *core.Store) {
@@ -178,12 +250,35 @@ func registerTools(srv *mcp.Server, store *core.Store) {
 		})
 
 	mcp.AddTool(srv, &mcp.Tool{Name: "file_search",
-		Description: "Search current visible versions by name, path or extracted text; supports directory prefix and exact metadata filters."},
+		Description: "Search current visible versions by name, path or extracted text; supports directory prefix and exact metadata filters. At least one of query, prefix or metadata is required."},
 		func(ctx context.Context, _ *mcp.CallToolRequest, in searchIn) (*mcp.CallToolResult, any, error) {
 			out, err := store.Search(ctx, actor(ctx), in.SpaceID, core.SearchInput{
 				Query: in.Query, Prefix: in.Prefix, Metadata: in.Metadata, Cursor: in.Cursor, Limit: in.Limit,
 			})
 			return toolResult(out, err)
+		})
+
+	mcp.AddTool(srv, &mcp.Tool{Name: "grant_list",
+		Description: "List a space's grants. Owner only."},
+		func(ctx context.Context, _ *mcp.CallToolRequest, in spaceIn) (*mcp.CallToolResult, any, error) {
+			out, err := store.ListGrantsAs(ctx, actor(ctx), in.SpaceID)
+			return toolResult(map[string]any{"grants": out}, err)
+		})
+
+	mcp.AddTool(srv, &mcp.Tool{Name: "grant_set",
+		Description: "Create or replace a space grant. Owner only; the last owner cannot be demoted."},
+		func(ctx context.Context, _ *mcp.CallToolRequest, in grantSetIn) (*mcp.CallToolResult, any, error) {
+			out, err := store.GrantAs(ctx, actor(ctx), in.SpaceID, in.ActorID, in.Role)
+			return toolResult(out, err)
+		})
+
+	mcp.AddTool(srv, &mcp.Tool{Name: "grant_revoke",
+		Description: "Remove a space grant. Owner only; the last owner cannot be removed."},
+		func(ctx context.Context, _ *mcp.CallToolRequest, in grantRevokeIn) (*mcp.CallToolResult, any, error) {
+			if err := store.RevokeGrantAs(ctx, actor(ctx), in.SpaceID, in.ActorID); err != nil {
+				return errorResult(err)
+			}
+			return toolResult(map[string]bool{"revoked": true}, nil)
 		})
 }
 
@@ -300,4 +395,15 @@ type searchIn struct {
 	Metadata map[string]any `json:"metadata,omitempty"`
 	Cursor   string         `json:"cursor,omitempty"`
 	Limit    int            `json:"limit,omitempty"`
+}
+
+type grantSetIn struct {
+	SpaceID string    `json:"space_id"`
+	ActorID string    `json:"actor_id"`
+	Role    core.Role `json:"role"`
+}
+
+type grantRevokeIn struct {
+	SpaceID string `json:"space_id"`
+	ActorID string `json:"actor_id"`
 }

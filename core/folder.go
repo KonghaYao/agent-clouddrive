@@ -159,9 +159,9 @@ func (s *Store) MoveFolder(ctx context.Context, p Principal, spaceID, folderID s
 	if _, err = tx.Exec(ctx, `SET CONSTRAINTS acd.entries_path_uq, acd.entries_name_uq DEFERRED`); err != nil {
 		return Entry{}, err
 	}
-	result, err := tx.Exec(ctx, `UPDATE acd.entries SET path=$3,name=$4,revision=revision+1
+	result, err := tx.Exec(ctx, `UPDATE acd.entries SET path=$3,name=$4,parent_id=$6,revision=revision+1
 		WHERE space_id=$1 AND id=$2 AND revision=$5 AND kind='folder'`,
-		spaceID, folderID, target, BaseName(target), in.Revision)
+		spaceID, folderID, target, BaseName(target), in.Revision, parentID)
 	if isUniqueViolation(err) {
 		return Entry{}, conflictf(ErrPathConflict, "target path already exists")
 	}
@@ -234,13 +234,68 @@ func (s *Store) DeleteFolder(ctx context.Context, p Principal, spaceID, folderID
 	if current != revision {
 		return conflictf(ErrVersionConflict, "folder revision changed")
 	}
-	var children bool
-	if err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM acd.entries WHERE space_id=$1 AND parent_id=$2)`,
-		spaceID, folderID).Scan(&children); err != nil {
+	// A folder is deletable only when it has no visible children: any child
+	// folder or live file blocks the delete. Soft-deleted and expired files are
+	// invisible, so they are purged together with the folder. Lock the child
+	// entries first so a concurrent soft-delete or move cannot change the set
+	// between this check and the cleanup.
+	rows, err := tx.Query(ctx, `SELECT id,kind FROM acd.entries
+		WHERE space_id=$1 AND parent_id=$2 ORDER BY id FOR UPDATE`, spaceID, folderID)
+	if err != nil {
 		return err
 	}
-	if children {
-		return conflictf(ErrPathConflict, "folder is not empty")
+	var fileIDs []string
+	for rows.Next() {
+		var id, kind string
+		if err = rows.Scan(&id, &kind); err != nil {
+			rows.Close()
+			return err
+		}
+		if kind == "folder" {
+			rows.Close()
+			return conflictf(ErrPathConflict, "folder is not empty")
+		}
+		fileIDs = append(fileIDs, id)
+	}
+	if err = rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	rows.Close()
+	if len(fileIDs) > 0 {
+		var live bool
+		if err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM acd.files
+			WHERE space_id=$1 AND entry_id = ANY($2::text[])
+			AND deleted_at IS NULL AND (expires_at IS NULL OR expires_at > clock_timestamp()))`,
+			spaceID, fileIDs).Scan(&live); err != nil {
+			return err
+		}
+		if live {
+			return conflictf(ErrPathConflict, "folder is not empty")
+		}
+		// shares_version_fk and versions_file_fk are RESTRICT, and files_head_fk
+		// is RESTRICT even though it is deferred, so clear the head pointer and
+		// remove dependants before the versions themselves.
+		if _, err = tx.Exec(ctx, `DELETE FROM acd.shares
+			WHERE space_id=$1 AND file_id = ANY($2::text[])`, spaceID, fileIDs); err != nil {
+			return err
+		}
+		if _, err = tx.Exec(ctx, `UPDATE acd.files SET head_version_id=NULL
+			WHERE space_id=$1 AND entry_id = ANY($2::text[])`, spaceID, fileIDs); err != nil {
+			return err
+		}
+		if _, err = tx.Exec(ctx, `DELETE FROM acd.versions
+			WHERE space_id=$1 AND file_id = ANY($2::text[])`, spaceID, fileIDs); err != nil {
+			return err
+		}
+		if _, err = tx.Exec(ctx, `DELETE FROM acd.files
+			WHERE space_id=$1 AND entry_id = ANY($2::text[])`, spaceID, fileIDs); err != nil {
+			return err
+		}
+		if _, err = tx.Exec(ctx, `DELETE FROM acd.entries
+			WHERE space_id=$1 AND parent_id=$2`, spaceID, folderID); err != nil {
+			return err
+		}
 	}
 	result, err := tx.Exec(ctx, `DELETE FROM acd.entries WHERE space_id=$1 AND id=$2 AND revision=$3 AND kind='folder'`,
 		spaceID, folderID, revision)

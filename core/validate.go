@@ -23,7 +23,8 @@ const (
 	maxPathBytes     = 1800
 	maxNameBytes     = 255
 	maxIDBytes       = 128
-	maxRequestKey    = 200
+	// maxRequestKey bounds request_id by UTF-8 characters, not bytes.
+	maxRequestKey = 200
 )
 
 // NormalizePath canonicalizes an absolute UTF-8 NFC path and rejects ambiguous
@@ -118,7 +119,7 @@ func validID(id string) bool {
 }
 
 func validRequestID(id string) bool {
-	return id != "" && len(id) <= maxRequestKey && utf8.ValidString(id) &&
+	return id != "" && utf8.ValidString(id) && utf8.RuneCountInString(id) <= maxRequestKey &&
 		strings.IndexFunc(id, unicode.IsControl) == -1
 }
 

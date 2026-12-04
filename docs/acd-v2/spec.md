@@ -33,7 +33,7 @@ MCP 工具失败时 `isError=true`，`content[0].text` 为 `{"code":"...","messa
 - `acd.files`：`entry_id` 主键，`head_version_id` 通过可延迟复合外键保证属于同一文件；`expires_at`、`deleted_at`、`revision`、`metadata`。
 - `acd.versions` 只追加：`seq` 同文件唯一且递增，指向不可变 SHA-256 blob；历史不含可变路径。
 - `acd.space_folders`：固定空间策略。显式目录加补全父目录可写；根目录仅在显式声明时开放。
-- `acd.grants(actor_id,space_id,role)`：reader < writer < owner。静态配置只负责身份与 `create_space`。
+- `acd.grants(actor_id,space_id,role)`：reader < writer < owner。静态配置只负责身份与 `create_space`。grant 仅由该 space 的 owner 通过 REST/MCP 管理（CLI 为管理入口），且最后一个 owner 不可被降级或移除。
 - `acd.requests(actor_id,request_id,fingerprint,operation,space_id,result)`：唯一键与写事务共同保证幂等。
 - `acd.blobs(hash,size,reclaim_state)`；GC 与写入共用 `pg_advisory_xact_lock` 按内容串行。
 - `acd.shares`：绑定固定 `version_id`，只存 `token_hash`；撤销/过期/文件失效后持续无效。
@@ -41,7 +41,9 @@ MCP 工具失败时 `isError=true`，`content[0].text` 为 `{"code":"...","messa
 
 ## 路径
 
-绝对路径、UTF-8、NFC、大小写敏感；组件 ≤255 字节、路径 ≤1800 字节。拒绝空段、`.`/`..`、反斜杠、控制字符、百分号编码的分隔符或点段、根目录写文件（除固定空间显式允许根）。移动子树时更新所有后代路径，循环、覆盖、跨空间隐式移动均拒绝。
+绝对路径、UTF-8、NFC、大小写敏感；组件 ≤255 字节、路径 ≤1800 字节。拒绝空段、`.`/`..`、反斜杠、控制字符、百分号编码的分隔符或点段、根目录写文件（除固定空间显式允许根）。移动子树时更新所有后代路径，循环、覆盖、跨空间隐式移动均拒绝。移动文件或目录时同时把被移动条目的 `parent_id` 更新为目标父目录；后代条目的 `parent_id` 保持不变。
+
+目录只有在“可见子项”为空时才能删除：存在任何子目录或存活文件时返回 409 `path_conflict`。仅包含已软删或已过期文件时允许删除，并在同一事务中清理这些不可见文件子项（依次删除 share、version、file、entry；`search_docs` 随 file 级联清理）。不可见文件随目录删除一并清理，删除后不可恢复；同一路径随后可重新创建。
 
 ## 写入
 
@@ -51,7 +53,7 @@ MCP 工具失败时 `isError=true`，`content[0].text` 为 `{"code":"...","messa
 
 ## 生命周期与分享
 
-过期或软删后列表、搜索、历史、复制、下载、分享立即拒绝。分享只读固定版本；令牌只返回一次；撤销按 share_id；文件删除或恢复时撤销旧分享。GC 默认 7 天宽限期、默认 dry-run；只有无版本引用的 blob 可物理删除。
+过期或软删后列表、搜索、历史、复制、下载、分享立即拒绝。分享只读固定版本；令牌只返回一次；撤销按 share_id；文件删除或恢复时撤销旧分享。目录删除时，其下已软删或已过期的不可见文件连同历史版本与分享一并清理，不可恢复。GC 默认 7 天宽限期、默认 dry-run；只有无版本引用的 blob 可物理删除。
 
 ## 协议
 

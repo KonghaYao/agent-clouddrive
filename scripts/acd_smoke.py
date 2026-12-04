@@ -79,6 +79,8 @@ def main():
     base = env("ACD_URL").rstrip("/")
     admin = env("ACD_ADMIN_TOKEN")
     outsider = env("ACD_OUTSIDER_TOKEN")
+    admin_id = env("ACD_ADMIN_ID")
+    outsider_id = env("ACD_OUTSIDER_ID")
 
     # --- REST: space creation -------------------------------------------------
     status, space, _ = call("POST", base + "/v2/spaces", admin, {
@@ -191,6 +193,49 @@ def main():
     expect(status, 404, "outsider space access", hidden)
     print("PASS outsider cannot see the space")
 
+    # --- REST: owner-managed grants ------------------------------------------
+    grants_url = base + "/v2/spaces/%s/grants" % space_id
+    outsider_url = grants_url + "/" + urllib.parse.quote(outsider_id, safe="")
+    status, _, _ = call("GET", grants_url, outsider)
+    expect(status, 404, "outsider list grants", None)
+    status, grant, _ = call("PUT", outsider_url, admin, {"role": "reader"})
+    expect(status, 200, "grant outsider reader", grant)
+    if grant.get("actor_id") != outsider_id or grant.get("role") != "reader" or not grant.get("created_at"):
+        fail("unexpected reader grant: %s" % grant)
+    status, visible, _ = call("GET", base + "/v2/spaces/%s" % space_id, outsider)
+    expect(status, 200, "reader sees the space", visible)
+    status, forbidden, _ = call("GET", grants_url, outsider)
+    expect(status, 403, "reader lists grants", forbidden)
+    status, forbidden, _ = call("POST", base + "/v2/spaces/%s/writes" % space_id, outsider, {
+        "request_id": request_id("smoke-grant-reader-write"),
+        "path": "/reader-write.md",
+        "data_base64": base64.b64encode(b"no").decode("ascii"),
+    })
+    expect(status, 403, "reader write", forbidden)
+    status, grant, _ = call("PUT", outsider_url, admin, {"role": "writer"})
+    expect(status, 200, "grant outsider writer", grant)
+    status, written, _ = call("POST", base + "/v2/spaces/%s/writes" % space_id, outsider, {
+        "request_id": request_id("smoke-grant-write"),
+        "path": "/writer.md",
+        "data_base64": base64.b64encode(b"writer").decode("ascii"),
+    })
+    expect(status, 201, "writer write", written)
+    status, forbidden, _ = call("PUT", grants_url + "/" + urllib.parse.quote(admin_id, safe=""), outsider, {
+        "role": "reader",
+    })
+    expect(status, 403, "writer manages grants", forbidden)
+    status, _, _ = call("DELETE", outsider_url, admin)
+    expect(status, 204, "revoke outsider", None)
+    status, gone, _ = call("GET", base + "/v2/spaces/%s" % space_id, outsider)
+    expect(status, 404, "revoked outsider", gone)
+    status, conflict, _ = call("PUT", grants_url + "/" + urllib.parse.quote(admin_id, safe=""), admin, {
+        "role": "reader",
+    })
+    expect(status, 409, "demote last owner", conflict)
+    status, conflict, _ = call("DELETE", grants_url + "/" + urllib.parse.quote(admin_id, safe=""), admin)
+    expect(status, 409, "revoke last owner", conflict)
+    print("PASS owner-managed grants are immediate and preserve the last owner")
+
     # --- REST: share lifecycle ----------------------------------------------
     status, share, _ = call("POST", base + "/v2/spaces/%s/shares" % space_id, admin, {
         "file_id": first["file_id"],
@@ -250,10 +295,13 @@ def main():
     names = {tool["name"] for tool in tools.get("tools", [])}
     required = {"space_list", "space_get", "entry_list", "entry_resolve", "folder_create",
                 "folder_move", "folder_delete", "file_write", "file_get", "file_update",
-                "file_delete", "version_list", "version_read", "file_search"}
+                "file_delete", "version_list", "version_read", "file_search",
+                "grant_list", "grant_set", "grant_revoke"}
     missing = required - names
     if missing:
         fail("MCP tools missing: %s" % sorted(missing))
+    if len(names) != 17:
+        fail("MCP listed %d tools, want 17: %s" % (len(names), sorted(names)))
     print("PASS MCP listed %d tools" % len(names))
 
     listed = mcp("tools/call", {"name": "space_list", "arguments": {}})

@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Agent CloudDrive V2
-  version: 2.0.0
+  version: 2.0.1
   description: |
     Generic space/folder/file/version service. REST and MCP share one Core.
     All errors use the Error schema. A missing or unauthorized space returns
@@ -18,6 +18,7 @@ tags:
   - name: versions
   - name: search
   - name: shares
+  - name: grants
 paths:
   /healthz:
     get:
@@ -62,7 +63,11 @@ paths:
               additionalProperties: false
               required: [request_id, name, mode]
               properties:
-                request_id: {type: string, minLength: 1, maxLength: 128}
+                request_id:
+                  type: string
+                  minLength: 1
+                  maxLength: 200
+                  description: At most 200 UTF-8 characters.
                 name: {type: string, maxLength: 256}
                 mode: {type: string, enum: [free, fixed]}
                 folders:
@@ -212,7 +217,13 @@ paths:
         "409": {$ref: "#/components/responses/Conflict"}
     delete:
       tags: [entries]
-      summary: Delete an empty folder
+      summary: Delete a folder with no visible children
+      description: |
+        The folder must have no child folders and no live files; otherwise the
+        request returns `path_conflict`. Soft-deleted or expired file children
+        are invisible and are purged with the folder, including their versions
+        and shares, in the same transaction. The purge is irreversible; the
+        same path may be recreated afterwards.
       parameters:
         - $ref: "#/components/parameters/Revision"
       responses:
@@ -243,7 +254,10 @@ paths:
               additionalProperties: false
               required: [request_id]
               properties:
-                request_id: {type: string}
+                request_id:
+                  type: string
+                  maxLength: 200
+                  description: At most 200 UTF-8 characters.
                 path:
                   type: string
                   description: Create-only. Required when file_id is absent.
@@ -264,7 +278,7 @@ paths:
                 expires_at:
                   type: string
                   format: date-time
-                  description: Absolute expiry; mutually exclusive with ttl_seconds.
+                  description: Absolute expiry; must be later than the current time. Mutually exclusive with ttl_seconds.
                 metadata:
                   type: object
                   additionalProperties: true
@@ -323,7 +337,7 @@ paths:
                 expires_at:
                   type: [string, "null"]
                   format: date-time
-                  description: A value sets expiry; null clears it.
+                  description: A value sets expiry and must be later than the current time; null clears it.
                 clear_expiry: {type: boolean}
       responses:
         "200":
@@ -419,7 +433,8 @@ paths:
       summary: Search current visible versions
       description: |
         Matches name, path and extracted text of the current head only. Expired,
-        soft-deleted and superseded versions never appear.
+        soft-deleted and superseded versions never appear. At least one of `q`,
+        `prefix` or `metadata` is required; an unfiltered search returns 400.
       parameters:
         - name: q
           in: query
@@ -506,6 +521,83 @@ paths:
         "401": {$ref: "#/components/responses/Unauthorized"}
         "403": {$ref: "#/components/responses/Forbidden"}
         "404": {$ref: "#/components/responses/NotFound"}
+  /v2/spaces/{space}/grants:
+    parameters:
+      - $ref: "#/components/parameters/Space"
+    get:
+      tags: [grants]
+      summary: List a space's grants
+      description: |
+        Owner only. Readers and writers receive 403; non-members and missing
+        spaces receive 404.
+      responses:
+        "200":
+          description: Grants
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [grants]
+                properties:
+                  grants:
+                    type: array
+                    items: {$ref: "#/components/schemas/Grant"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+  /v2/spaces/{space}/grants/{actor}:
+    parameters:
+      - $ref: "#/components/parameters/Space"
+      - name: actor
+        in: path
+        required: true
+        description: |
+          Opaque actor id. Its syntax is validated, but the actor does not have
+          to exist in the current authenticator configuration when the grant is
+          created.
+        schema: {type: string}
+    put:
+      tags: [grants]
+      summary: Create or replace a grant
+      description: |
+        Owner only. Creates the grant when the actor has none and replaces the
+        role when one exists; `created_at` is preserved. Demoting the last owner
+        returns 409 `path_conflict`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [role]
+              properties:
+                role: {type: string, enum: [reader, writer, owner]}
+      responses:
+        "200":
+          description: Created or replaced grant
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Grant"}
+        "400": {$ref: "#/components/responses/Invalid"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "409": {$ref: "#/components/responses/Conflict"}
+        "503": {$ref: "#/components/responses/TemporaryFailure"}
+    delete:
+      tags: [grants]
+      summary: Revoke a grant
+      description: |
+        Owner only. Removing the last owner returns 409 `path_conflict`; a
+        target without a grant returns 404.
+      responses:
+        "204": {description: Revoked}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "409": {$ref: "#/components/responses/Conflict"}
+        "503": {$ref: "#/components/responses/TemporaryFailure"}
   /s/{token}:
     parameters:
       - name: token
@@ -556,8 +648,8 @@ components:
     Limit:
       name: limit
       in: query
-      description: Page size; server-enforced bounds.
-      schema: {type: integer, minimum: 1}
+      description: Page size. Omit or set 0 for the default of 50; values above 200 are rejected.
+      schema: {type: integer, minimum: 0}
   responses:
     Invalid:
       description: Invalid input
@@ -615,6 +707,14 @@ components:
         folders:
           type: array
           items: {type: string}
+        created_at: {type: string, format: date-time}
+    Grant:
+      type: object
+      required: [actor_id, space_id, role, created_at]
+      properties:
+        actor_id: {type: string}
+        space_id: {type: string}
+        role: {type: string, enum: [reader, writer, owner]}
         created_at: {type: string, format: date-time}
     SourceVersion:
       type: object

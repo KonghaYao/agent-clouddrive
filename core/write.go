@@ -58,9 +58,6 @@ func (s *Store) Write(ctx context.Context, p Principal, spaceID string, in Write
 		if !validID(in.FileID) || !validID(in.BaseVersion) {
 			return WriteResult{}, invalidf("file_id and base_version are required")
 		}
-		if in.Metadata != nil || in.TTLSeconds != nil || in.ExpiresAt != nil {
-			return WriteResult{}, invalidf("metadata and expiry are only valid on create")
-		}
 	}
 	if in.HasData && len(in.Data) > MaxBytes {
 		return WriteResult{}, conflictf(ErrTooLarge, "content exceeds %d bytes", MaxBytes)
@@ -161,7 +158,7 @@ func (s *Store) Write(ctx context.Context, p Principal, spaceID string, in Write
 	if in.FileID == "" {
 		out, err = s.createFile(ctx, tx, p, spaceID, path, hash, content, metadataJSON, in, policy)
 	} else {
-		out, err = s.updateFile(ctx, tx, p, spaceID, in.FileID, in.BaseVersion, hash, content, in.Source, policy)
+		out, err = s.updateFile(ctx, tx, p, spaceID, in.FileID, in.BaseVersion, hash, content, in, policy)
 	}
 	if err != nil {
 		return WriteResult{}, err
@@ -286,7 +283,7 @@ func (s *Store) createFile(ctx context.Context, tx pgx.Tx, p Principal, spaceID,
 }
 
 func (s *Store) updateFile(ctx context.Context, tx pgx.Tx, p Principal, spaceID, fileID, baseVersion, hash string,
-	content []byte, source *SourceVersion, policy spacePolicy) (WriteResult, error) {
+	content []byte, in WriteInput, policy spacePolicy) (WriteResult, error) {
 	var (
 		path         string
 		name         string
@@ -315,6 +312,23 @@ func (s *Store) updateFile(ctx context.Context, tx pgx.Tx, p Principal, spaceID,
 	if head != baseVersion {
 		return WriteResult{}, conflictf(ErrVersionConflict, "base_version does not match the current head")
 	}
+	// An update may replace metadata and adjust expiry. Omitted properties keep
+	// their stored value; metadata is always a full replacement when present.
+	newMetadataJSON := metadataJSON
+	if in.Metadata != nil {
+		newMetadataJSON, err = CanonicalMetadata(in.Metadata)
+		if err != nil {
+			return WriteResult{}, err
+		}
+	}
+	newExpires := expires
+	if in.TTLSeconds != nil {
+		if err = tx.QueryRow(ctx, `SELECT clock_timestamp() + make_interval(secs => $1::double precision)`, *in.TTLSeconds).Scan(&newExpires); err != nil {
+			return WriteResult{}, err
+		}
+	} else if in.ExpiresAt != nil {
+		newExpires = in.ExpiresAt
+	}
 	if s.testHookBeforeCommit != nil {
 		if err := s.testHookBeforeCommit(ctx); err != nil {
 			return WriteResult{}, err
@@ -329,8 +343,8 @@ func (s *Store) updateFile(ctx context.Context, tx pgx.Tx, p Principal, spaceID,
 	if err = requireRole(policy, RoleWriter); err != nil {
 		return WriteResult{}, err
 	}
-	if source != nil {
-		if err = s.recheckSource(ctx, tx, p, *source, hash); err != nil {
+	if in.Source != nil {
+		if err = s.recheckSource(ctx, tx, p, *in.Source, hash); err != nil {
 			return WriteResult{}, err
 		}
 	}
@@ -343,7 +357,7 @@ func (s *Store) updateFile(ctx context.Context, tx pgx.Tx, p Principal, spaceID,
 	if _, err = tx.Exec(ctx, `INSERT INTO acd.versions(id,space_id,file_id,seq,blob_hash,size,media_type,author,
 		source_space_id,source_version_id) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
 		versionID, spaceID, fileID, seq, hash, len(content), mediaType, p.ID,
-		sourceSpacePtr(source), sourceVersionPtr(source)); err != nil {
+		sourceSpace(in), sourceVersion(in)); err != nil {
 		return WriteResult{}, err
 	}
 	result, err := tx.Exec(ctx, `UPDATE acd.entries SET revision=revision+1
@@ -354,9 +368,11 @@ func (s *Store) updateFile(ctx context.Context, tx pgx.Tx, p Principal, spaceID,
 	if result.RowsAffected() == 0 {
 		return WriteResult{}, conflictf(ErrVersionConflict, "file revision changed")
 	}
-	result, err = tx.Exec(ctx, `UPDATE acd.files SET head_version_id=$3,content_type=$4,updated_at=clock_timestamp()
+	result, err = tx.Exec(ctx, `UPDATE acd.files SET head_version_id=$3,content_type=$4,metadata=$5::jsonb,
+		expires_at=$6,updated_at=clock_timestamp()
 		WHERE space_id=$1 AND entry_id=$2 AND deleted_at IS NULL
-		AND (expires_at IS NULL OR expires_at > clock_timestamp())`, spaceID, fileID, versionID, mediaType)
+		AND (expires_at IS NULL OR expires_at > clock_timestamp())`, spaceID, fileID, versionID, mediaType,
+		string(newMetadataJSON), newExpires)
 	if err != nil {
 		return WriteResult{}, err
 	}
@@ -368,7 +384,7 @@ func (s *Store) updateFile(ctx context.Context, tx pgx.Tx, p Principal, spaceID,
 		ON CONFLICT(space_id,file_id) DO UPDATE SET version_id=EXCLUDED.version_id,name=EXCLUDED.name,
 		path=EXCLUDED.path,body=EXCLUDED.body,indexed=EXCLUDED.indexed,media_type=EXCLUDED.media_type,
 		metadata=EXCLUDED.metadata,updated_at=clock_timestamp()`,
-		spaceID, fileID, versionID, name, path, body, indexed, mediaType, string(metadataJSON)); err != nil {
+		spaceID, fileID, versionID, name, path, body, indexed, mediaType, string(newMetadataJSON)); err != nil {
 		return WriteResult{}, err
 	}
 	return WriteResult{SpaceID: spaceID, FileID: fileID, VersionID: versionID, Path: path,

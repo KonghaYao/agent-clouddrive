@@ -26,6 +26,8 @@ export ACD_BLOB_DIR="$d/blobs"
 export ACD_ACTORS_FILE="$d/actors.json"
 export ACD_ADMIN_TOKEN=$(openssl rand -hex 24)
 export ACD_OUTSIDER_TOKEN=$(openssl rand -hex 24)
+export ACD_ADMIN_ID=smoke-admin
+export ACD_OUTSIDER_ID=smoke-outsider
 # Stable for both runs so the restart replays the same requests; unique per
 # check invocation so stale state from an earlier run is never replayed.
 export ACD_SMOKE_RUN_ID="check-$(openssl rand -hex 8)"

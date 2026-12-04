@@ -3,6 +3,7 @@
 package acdhttp
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/base64"
@@ -17,6 +18,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/agentclouddrive/agent-clouddrive/core"
 	"github.com/agentclouddrive/agent-clouddrive/internal/acdauth"
@@ -75,6 +77,9 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /v2/spaces/{space}/shares", s.protected(s.createShare))
 	mux.HandleFunc("GET /v2/spaces/{space}/shares", s.protected(s.listShares))
 	mux.HandleFunc("DELETE /v2/spaces/{space}/shares/{id}", s.protected(s.revokeShare))
+	mux.HandleFunc("GET /v2/spaces/{space}/grants", s.protected(s.listGrants))
+	mux.HandleFunc("PUT /v2/spaces/{space}/grants/{actor}", s.protected(s.setGrant))
+	mux.HandleFunc("DELETE /v2/spaces/{space}/grants/{actor}", s.protected(s.revokeGrant))
 	if s.mcp != nil {
 		mux.Handle("/mcp", s.mcp)
 	}
@@ -425,6 +430,41 @@ func (s *Server) revokeShare(w http.ResponseWriter, r *http.Request, p core.Prin
 	w.WriteHeader(http.StatusNoContent)
 }
 
+func (s *Server) listGrants(w http.ResponseWriter, r *http.Request, p core.Principal) {
+	grants, err := s.store.ListGrantsAs(r.Context(), p, r.PathValue("space"))
+	if err != nil {
+		problem(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"grants": grants})
+}
+
+type grantRequest struct {
+	Role core.Role `json:"role"`
+}
+
+func (s *Server) setGrant(w http.ResponseWriter, r *http.Request, p core.Principal) {
+	var req grantRequest
+	if err := decodeJSON(w, r, &req, smallBody); err != nil {
+		problem(w, r, err)
+		return
+	}
+	grant, err := s.store.GrantAs(r.Context(), p, r.PathValue("space"), r.PathValue("actor"), req.Role)
+	if err != nil {
+		problem(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, grant)
+}
+
+func (s *Server) revokeGrant(w http.ResponseWriter, r *http.Request, p core.Principal) {
+	if err := s.store.RevokeGrantAs(r.Context(), p, r.PathValue("space"), r.PathValue("actor")); err != nil {
+		problem(w, r, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
 func (s *Server) readShared(w http.ResponseWriter, r *http.Request) {
 	out, err := s.store.ReadShared(r.Context(), r.PathValue("token"))
 	if err != nil {
@@ -517,13 +557,23 @@ func invalidf(format string, args ...any) error {
 
 func decodeJSON(w http.ResponseWriter, r *http.Request, dst any, limit int64) error {
 	r.Body = http.MaxBytesReader(w, r.Body, limit)
-	dec := json.NewDecoder(r.Body)
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(dst); err != nil {
+	body, err := io.ReadAll(r.Body)
+	if err != nil {
 		var maxErr *http.MaxBytesError
 		if errors.As(err, &maxErr) {
 			return core.ErrTooLarge
 		}
+		return invalidf("request body is invalid JSON")
+	}
+	// encoding/json silently replaces invalid UTF-8 with U+FFFD. Reject the raw
+	// bytes before decoding so malformed paths and names are never normalized
+	// into a different, valid-looking value.
+	if !utf8.Valid(body) {
+		return invalidf("request body is not valid UTF-8")
+	}
+	dec := json.NewDecoder(bytes.NewReader(body))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(dst); err != nil {
 		return invalidf("request body is invalid JSON")
 	}
 	var extra any

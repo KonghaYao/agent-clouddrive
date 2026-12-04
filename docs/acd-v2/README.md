@@ -14,6 +14,7 @@ historical product and is intentionally untouched. Start the V2 service with
 
 - [Quick start](#quick-start)
 - [Actors and permissions](#actors-and-permissions)
+- [Grant management](#grant-management)
 - [Configuration](#configuration)
 - [CLI](#cli)
 - [Protocols](#protocols)
@@ -91,6 +92,35 @@ Rules:
   destination. The destination response never reveals source paths, members or
   private metadata.
 
+## Grant management
+
+Space owners manage grants over REST or MCP:
+
+```bash
+# REST: list, create/replace, revoke (owner token required)
+curl -s "$BASE/v2/spaces/$SPACE/grants" -H "Authorization: Bearer $OWNER"
+curl -s -X PUT "$BASE/v2/spaces/$SPACE/grants/$BOB" \
+  -H "Authorization: Bearer $OWNER" -H 'Content-Type: application/json' \
+  -d '{"role":"reader"}'
+curl -s -X DELETE "$BASE/v2/spaces/$SPACE/grants/$BOB" \
+  -H "Authorization: Bearer $OWNER"
+```
+
+MCP exposes the same operations as `grant_list`, `grant_set` and
+`grant_revoke`. All three are owner-only: readers and writers get
+`403 forbidden`, while non-members and missing spaces get `404 not_found`.
+Grant changes take effect immediately on both surfaces. The CLI (`acd grant` /
+`acd revoke`) remains available for administrative use and bypasses the
+principal check because it already requires database access.
+
+Actor ids are opaque identifiers supplied by the authenticator. The server
+validates their syntax but does not require the actor to be present in the
+current `ACD_ACTORS_FILE`; a grant may be created before that identity appears.
+
+A space must always retain at least one owner. Demoting or revoking the last
+owner fails with `409 path_conflict`, including concurrent changes from two
+owners.
+
 ## Configuration
 
 | Variable | Required | Default | Meaning |
@@ -103,8 +133,8 @@ Rules:
 | `ACD_SHUTDOWN_TIMEOUT` | no | `10s` | Graceful shutdown budget. |
 
 Bodies are capped at 24 MiB on the wire and 16 MiB decoded; metadata is capped
-at 16 KiB; MCP inline text is capped at 1 MiB. Oversized input returns
-`too_large`.
+at 16 KiB; MCP inline text is capped at 1 MiB. An oversized request body returns
+`too_large`; an oversized metadata object is rejected as `invalid_input`.
 
 ## CLI
 
@@ -189,16 +219,21 @@ equivalent `--build-arg`).
   with different input returns `request_conflict`.
 - **Versioning**: updates use `file_id` + `base_version` and append an
   immutable version. A stale base returns `version_conflict`. Historical
-  versions remain readable by id, including after the head moves or the file is
-  soft-deleted.
+  versions remain readable by id while the file is live; once the file is
+  soft-deleted or expired, every historical version is rejected as well.
 - **Conflicts**: folder and file names are protected by deferred unique
   constraints inside the writing transaction, not by read-then-write checks.
   Same-name conflicts return `path_conflict`.
 - **Search**: only the current head of live files is indexed. Superseded text
-  and soft-deleted or expired files do not appear in default search.
-- **Lifecycle**: `expires_at` hides a file from lists, search, history and
-  shares once passed; the bytes are reclaimed only by GC after no version
-  references them.
+  and soft-deleted or expired files do not appear in default search. A search
+  must provide at least one of `q`, `prefix` or `metadata`; otherwise it returns
+  `400 invalid_input`.
+- **Pagination**: list and search `limit` defaults to 50 when omitted or 0 and
+  may not exceed 200.
+- **Lifecycle**: `expires_at` must be later than the current time and hides a
+  file from lists, search, history and shares once passed; the bytes are
+  reclaimed only by GC after no version references them. On update, sending
+  `expires_at: null` clears the expiry.
 - **Shares**: a share pins an exact version, returns its bearer token once,
   stores only its SHA-256 digest, and stops resolving after expiry or
   revocation.
