@@ -27,3 +27,5 @@ tests
 docs
 
 **/preflight-result.json
+
+.library-local/

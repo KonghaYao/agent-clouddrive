@@ -1,3 +1,5 @@
+> **[ACD V2 Library Service](docs/library-v2.md)** · Start with `cmd/library` for project libraries, agent artifacts and shared version storage. The existing drive deployment is documented below.
+
 # Agent CloudDrive v1
 
 A single-node, agent-native cloud drive implementation: **Hertz + official MCP Go SDK**, **PostgreSQL / sqlc / pgx**, **NATS JetStream**, official **oCIS**, **RustFS**, **Keycloak**, **Meilisearch**, and **React / Ant Design / Uppy tus**. Native storage is private; REST and MCP share the same business authorization and durable operations.
